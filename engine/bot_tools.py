@@ -1342,8 +1342,13 @@ class FacingOpenDefendTool:
                 observed = float(stats.get("fold_to_three_bet_rate", 0.0) or 0.0)
             except (TypeError, ValueError):
                 faced = 0.0
-            weight = min(1.0, faced / self.faced_three_bet_full)
-            rate += weight * (max(0.0, min(0.95, observed)) - rate)
+            # Beta shrinkage: the default counts as faced_three_bet_full
+            # observations, so ten hands move the read only part of the way
+            # and the estimate keeps converging as the sample grows.
+            observed = max(0.0, min(0.95, observed))
+            faced = max(0.0, faced)
+            prior = self.faced_three_bet_full
+            rate = (rate * prior + observed * faced) / (prior + faced) if prior + faced > 0 else rate
         return rate
 
     def _choose_by_ev(

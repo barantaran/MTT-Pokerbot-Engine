@@ -74,11 +74,16 @@ class DefendByEvTests(unittest.TestCase):
         self.assertActions(self.ev, never_folds, {"As9s": "call", "7s7d": "call", "AsKd": "raise"})
 
     def test_against_an_opener_who_folds_a_lot_reraises_wider(self):
-        folds_a_lot = dict(BTN_VS_CO, **opener(0.75))
-        self.assertActions(self.ev, BTN_VS_CO, {"KsQd": "fold", "KsJs": "fold", "AsJd": "call"})
-        self.assertActions(self.ev, folds_a_lot, {"KsQd": "raise", "KsJs": "raise", "AsJd": "raise", "7s2d": "fold"})
-        # One faced 3-bet is too few to move far from the default.
-        self.assertActions(self.ev, dict(BTN_VS_CO, **opener(0.75, faced=1)), {"KsQd": "fold", "AsJd": "call"})
+        self.assertActions(self.ev, BB_VS_BTN, {"7s2d": "fold", "Ts9s": "call"})
+        folds_a_lot = dict(BB_VS_BTN, **opener(0.75, faced=40))
+        self.assertActions(self.ev, folds_a_lot, {"7s2d": "raise", "Ts9s": "raise"})
+
+    def test_a_short_sample_moves_the_read_only_part_way(self):
+        # Ten faced 3-bets at 75% folds: shrunk toward the 50% default,
+        # so the bot widens its 3-bets without re-raising any two cards.
+        ten_hands = dict(BB_VS_BTN, **opener(0.75, faced=10))
+        self.assertActions(self.ev, ten_hands, {"7s2d": "fold", "Ts9s": "raise"})
+        self.assertActions(self.ev, dict(BB_VS_BTN, **opener(0.75, faced=1)), {"Ts9s": "call"})
 
     def test_continuing_hands_are_kept_without_stats(self):
         # Without stats EV mode changes which continuing hands re-raise, not
