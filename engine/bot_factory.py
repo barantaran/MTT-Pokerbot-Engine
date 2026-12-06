@@ -122,6 +122,7 @@ _TOOL_NAME_ALIASES = {
     "endgame_conversion": "endgame",
     "cbet_pressure": "cbet",
     "bluff_pressure": "bluff",
+    "first_in_open_chart": "openchart",
 }
 
 _POPULATION_NAME_ALIASES = {

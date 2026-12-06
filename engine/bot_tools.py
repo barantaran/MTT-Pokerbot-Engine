@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Dict, Iterable, Mapping, Protocol
 
 from engine.icm import calculate_exact_icm
+from engine.open_charts import DEFAULT_OPEN_CHARTS, chart_seat, expand_charts, hand_key
 
 try:
     from treys import Card
@@ -1114,6 +1115,77 @@ class BluffPressureTool:
             return None
 
 
+class FirstInOpenChartTool:
+    """Open an unopened preflop pot from a raise-first-in chart.
+
+    The equity thresholds measure a hand against every player still to act as
+    a caller with a random hand, so at a full table no hand reaches the raise
+    line and even aces are folded. In that one spot this tool decides instead:
+    a hand in the seat's chart raises to the open size, any other hand folds.
+    Below ``jam_below_bb`` a chart hand moves all in instead of raising small.
+    """
+
+    name = "first_in_open_chart"
+
+    def __init__(
+        self,
+        *,
+        priority: int = 25,
+        enabled: bool = True,
+        jam_below_bb: float = 12.0,
+        pressure_per_seat: float = 0.25,
+        charts: Mapping[Any, Any] | None = None,
+    ):
+        self.priority = int(priority)
+        self.enabled = bool(enabled)
+        self.jam_below_bb = max(0.0, float(jam_below_bb))
+        # Payout pressure that moves the opener one seat tighter (0 = never).
+        self.pressure_per_seat = max(0.0, float(pressure_per_seat))
+        self.charts = expand_charts(charts or DEFAULT_OPEN_CHARTS)
+
+    def apply(self, context: DecisionContext, game_state: Mapping[str, Any]) -> DecisionContext:
+        if not self.enabled or context.forced_action is not None:
+            return context
+        if context.street != 0 or context.spot_type != "unknown" or context.call_amount <= 0:
+            return context
+        if context.max_raise_extra < max(1, context.min_raise) or context.open_size <= 0:
+            return context
+        hand = self._hand(game_state.get("hole_cards"))
+        if hand is None:
+            return context
+
+        steps = int(context.payout_pressure / self.pressure_per_seat) if self.pressure_per_seat > 0 else 0
+        seat = chart_seat(context.active_players - 1, steps)
+        in_chart = hand in self.charts.get(seat, frozenset())
+        jam = context.stack_bb < self.jam_below_bb
+        amount = 0
+        if in_chart:
+            amount = context.max_raise_extra if jam else min(context.max_raise_extra, context.open_size)
+        forced = context.with_forced_action("raise" if in_chart else "fold", amount)
+        return forced.with_tool_event(
+            {
+                "tool": self.name,
+                "decision": ("jam" if jam else "open") if in_chart else "fold",
+                "hand": hand,
+                "players_behind": context.active_players - 1,
+                "chart_seat": seat,
+                "amount": amount,
+            }
+        )
+
+    def _hand(self, raw_cards: Any) -> str | None:
+        if Card is None:
+            return None
+        try:
+            first, second = (int(card) for card in raw_cards)
+            return hand_key(
+                Card.get_rank_int(first), Card.get_suit_int(first),
+                Card.get_rank_int(second), Card.get_suit_int(second),
+            )
+        except (TypeError, ValueError):
+            return None
+
+
 TOOL_REGISTRY = {
     "icm_pressure": ICMPressureTool,
     "ICMPressureTool": ICMPressureTool,
@@ -1129,6 +1201,8 @@ TOOL_REGISTRY = {
     "ContinuationPressureTool": ContinuationPressureTool,
     "bluff_pressure": BluffPressureTool,
     "BluffPressureTool": BluffPressureTool,
+    "first_in_open_chart": FirstInOpenChartTool,
+    "FirstInOpenChartTool": FirstInOpenChartTool,
 }
 
 
