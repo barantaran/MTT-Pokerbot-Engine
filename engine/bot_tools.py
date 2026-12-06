@@ -7,6 +7,7 @@ from typing import Any, Dict, Iterable, Mapping, Protocol
 from engine.icm import calculate_exact_icm
 from engine.open_charts import (
     DEFAULT_OPEN_CHARTS,
+    LIMP_SEAT,
     chart_seat,
     expand_charts,
     hand_key,
@@ -1303,6 +1304,109 @@ class FacingOpenDefendTool:
             return {"BB": context.big_blind, "SB": context.big_blind // 2}.get(context.position, 0)
 
 
+class LimpedPotTool:
+    """Play a limped preflop pot from calculated equity.
+
+    The equity thresholds limp behind with queens and ace-king and raise only
+    kings and aces. Here the hand is measured against a limping range:
+    raise to isolate when the equity is high enough for the players still
+    behind, limp behind (or complete) when realised equity covers the pot
+    odds, otherwise fold. In the big blind the choice is raise or check.
+    """
+
+    name = "limped_pot"
+
+    def __init__(
+        self,
+        *,
+        priority: int = 27,
+        enabled: bool = True,
+        raise_equity: float = 0.54,
+        raise_margin_per_player_behind: float = 0.01,
+        out_of_position_margin: float = 0.03,
+        realization_in_position: float = 1.0,
+        realization_out_of_position: float = 0.85,
+        realization_slope: float = 1.2,
+        call_margin: float = 0.12,
+        call_margin_per_player_behind: float = 0.04,
+        jam_below_bb: float = 12.0,
+        pressure_weight: float = 0.10,
+    ):
+        self.priority = int(priority)
+        self.enabled = bool(enabled)
+        self.raise_equity = float(raise_equity)
+        self.raise_margin_per_player_behind = max(0.0, float(raise_margin_per_player_behind))
+        self.out_of_position_margin = max(0.0, float(out_of_position_margin))
+        self.realization_in_position = float(realization_in_position)
+        self.realization_out_of_position = float(realization_out_of_position)
+        self.realization_slope = max(0.0, float(realization_slope))
+        # Limping behind needs this much more than the pot odds: a limped
+        # hand rarely wins the pot without improving.
+        self.call_margin = max(0.0, float(call_margin))
+        self.call_margin_per_player_behind = max(0.0, float(call_margin_per_player_behind))
+        self.jam_below_bb = max(0.0, float(jam_below_bb))
+        self.pressure_weight = max(0.0, float(pressure_weight))
+
+    def apply(self, context: DecisionContext, game_state: Mapping[str, Any]) -> DecisionContext:
+        if not self.enabled or context.forced_action is not None:
+            return context
+        if context.street != 0 or context.spot_type != "limped":
+            return context
+        hand = _hand_key(game_state.get("hole_cards"))
+        equity = open_chart_equity().get(LIMP_SEAT, {}).get(hand) if hand else None
+        if equity is None:
+            return context
+
+        # Money in the pot beyond the blinds is the limps (and any antes).
+        limped = max(0, context.pot_size - context.big_blind - context.big_blind // 2)
+        limpers = max(1, round(limped / float(context.big_blind)))
+        # The blinds play out of position, except the big blind against a
+        # small blind that completed.
+        in_position = context.position not in {"SB", "BB"} or (
+            context.position == "BB" and context.active_players == 2
+        )
+        players_behind = 0 if context.position == "BB" else max(0, context.active_players - 1 - limpers)
+        pressure = context.payout_pressure * self.pressure_weight
+        raise_needs = (
+            self.raise_equity
+            + players_behind * self.raise_margin_per_player_behind
+            + (0.0 if in_position else self.out_of_position_margin)
+            + pressure
+        )
+
+        action, amount = ("call", 0) if context.call_amount <= 0 else ("fold", 0)
+        can_raise = context.max_raise_extra >= max(1, context.min_raise)
+        if equity >= raise_needs and can_raise:
+            # Raise to the open size plus the limped money.
+            raise_by = max(context.min_raise, context.open_size + limped - context.call_amount)
+            if context.stack_bb < self.jam_below_bb:
+                raise_by = context.max_raise_extra
+            action, amount = "raise", min(context.max_raise_extra, raise_by)
+        elif context.call_amount > 0:
+            base = self.realization_in_position if in_position else self.realization_out_of_position
+            realization = max(0.4, base - self.realization_slope * max(0.0, 0.5 - equity))
+            call_needs = (
+                context.call_amount / float(context.pot_size + context.call_amount)
+                + self.call_margin
+                + players_behind * self.call_margin_per_player_behind
+                + pressure
+            )
+            if equity * realization >= call_needs:
+                action = "call"
+        return context.with_forced_action(action, amount).with_tool_event(
+            {
+                "tool": self.name,
+                "decision": action,
+                "hand": hand,
+                "equity": equity,
+                "raise_needs": round(raise_needs, 4),
+                "limpers": limpers,
+                "players_behind": players_behind,
+                "amount": amount,
+            }
+        )
+
+
 def _hand_key(raw_cards: Any) -> str | None:
     if Card is None:
         return None
@@ -1335,6 +1439,8 @@ TOOL_REGISTRY = {
     "FirstInOpenChartTool": FirstInOpenChartTool,
     "facing_open_defend": FacingOpenDefendTool,
     "FacingOpenDefendTool": FacingOpenDefendTool,
+    "limped_pot": LimpedPotTool,
+    "LimpedPotTool": LimpedPotTool,
 }
 
 

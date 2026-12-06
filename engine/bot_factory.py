@@ -124,6 +124,7 @@ _TOOL_NAME_ALIASES = {
     "bluff_pressure": "bluff",
     "first_in_open_chart": "openchart",
     "facing_open_defend": "defend",
+    "limped_pot": "limp",
 }
 
 _POPULATION_NAME_ALIASES = {

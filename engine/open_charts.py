@@ -31,6 +31,18 @@ DEFAULT_OPEN_CHARTS: dict[int, str] = {
        "A2o+, K9o+, Q9o+, J9o+, T9o",
 }
 
+# Key of the limping range in the equity table.
+LIMP_SEAT = 0
+
+
+def limp_range() -> frozenset[str]:
+    """Hands assumed to limp: playable on the button, too weak for a
+    lojack open. A strong player raises the rest or folds."""
+
+    charts = expand_charts(DEFAULT_OPEN_CHARTS)
+    return charts[2] - charts[5]
+
+
 # Loosest seat first: tightening for ICM walks down this list.
 SEATS_LOOSE_TO_TIGHT = (2, 1, 3, 4, 5, 6, 7, 8)
 
@@ -120,7 +132,8 @@ def opener_seat(game_state: Mapping[str, Any]) -> int | None:
 
 @lru_cache(maxsize=1)
 def open_chart_equity() -> dict[int, dict[str, float]]:
-    """hand -> all-in equity against each seat's opening range
+    """hand -> all-in equity against each seat's opening range, and under
+    ``LIMP_SEAT`` against the limping range
     (built by engine/build_open_chart_equity.py)."""
 
     payload = json.loads(Path(__file__).with_name("open_chart_equity.json").read_text())

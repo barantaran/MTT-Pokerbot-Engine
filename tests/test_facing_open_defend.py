@@ -124,7 +124,7 @@ class FacingOpenDefendTests(unittest.TestCase):
 
     def test_equity_table_covers_every_hand_and_seat(self):
         table = open_chart_equity()
-        self.assertEqual(sorted(table), [1, 2, 3, 4, 5, 6, 7, 8])
+        self.assertEqual(sorted(table), [0, 1, 2, 3, 4, 5, 6, 7, 8])
         self.assertTrue(all(len(hands) == 169 for hands in table.values()))
         self.assertGreater(table[8]["AA"], 0.80)
         self.assertLess(table[8]["KQo"], table[2]["KQo"])

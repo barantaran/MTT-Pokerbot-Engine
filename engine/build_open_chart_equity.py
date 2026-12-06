@@ -1,5 +1,6 @@
 """Build engine/open_chart_equity.json: the all-in equity of each of the 169
-starting hands against each seat's opening range (engine/open_charts.py).
+starting hands against each seat's opening range and against the limping
+range (engine/open_charts.py).
 
 The defend tool reads the table instead of estimating at decision time.
 Rerun after changing the opening charts:
@@ -17,7 +18,7 @@ from pathlib import Path
 
 from treys import Card, Evaluator
 
-from engine.open_charts import DEFAULT_OPEN_CHARTS, RANKS, expand_charts
+from engine.open_charts import DEFAULT_OPEN_CHARTS, LIMP_SEAT, RANKS, expand_charts, limp_range
 
 OUTPUT = Path(__file__).with_name("open_chart_equity.json")
 SUITS = "shdc"
@@ -74,6 +75,7 @@ def main() -> None:
     iterations = int(sys.argv[1]) if len(sys.argv) > 1 else 4000
     charts = expand_charts(DEFAULT_OPEN_CHARTS)
     jobs = [(seat, sorted(hands), iterations) for seat, hands in charts.items()]
+    jobs.append((LIMP_SEAT, sorted(limp_range()), iterations))
     with Pool(len(jobs)) as pool:
         table = dict(pool.map(seat_equities, jobs))
     payload = {
