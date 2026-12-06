@@ -10,7 +10,10 @@ not solver exports. Replace them through the tool's ``charts`` param.
 
 from __future__ import annotations
 
-from typing import Iterable, Mapping
+import json
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Iterable, Mapping
 
 RANKS = "23456789TJQKA"
 
@@ -87,3 +90,38 @@ def chart_seat(players_behind: int, tighten_steps: int = 0) -> int:
     seat = max(1, min(8, int(players_behind)))
     index = SEATS_LOOSE_TO_TIGHT.index(seat) + max(0, int(tighten_steps))
     return SEATS_LOOSE_TO_TIGHT[min(index, len(SEATS_LOOSE_TO_TIGHT) - 1)]
+
+
+# Engine position labels in order of action; the first seat to act is "UTG"
+# at any table size, so the label alone does not name the seat.
+_ENGINE_EARLY_LABELS = ("UTG", "UTG_1", "UTG_2", "LJ", "HJ", "CO")
+
+
+def opener_seat(game_state: Mapping[str, Any]) -> int | None:
+    """Players that were still to act behind the preflop raiser when they opened.
+
+    ``opponent_seats_behind`` wins when the caller knows it. Otherwise it comes
+    from the engine's position label and the table size.
+    """
+
+    explicit = game_state.get("opponent_seats_behind")
+    if explicit is not None:
+        return max(1, min(8, int(explicit)))
+    label = str(game_state.get("opponent_position") or "").upper()
+    if label == "BTN":
+        return 2
+    if label == "SB":
+        return 1
+    if label not in _ENGINE_EARLY_LABELS:
+        return None
+    table_size = len(game_state.get("table_stacks") or ()) or 9
+    return max(3, min(8, table_size - 1 - _ENGINE_EARLY_LABELS.index(label)))
+
+
+@lru_cache(maxsize=1)
+def open_chart_equity() -> dict[int, dict[str, float]]:
+    """hand -> all-in equity against each seat's opening range
+    (built by engine/build_open_chart_equity.py)."""
+
+    payload = json.loads(Path(__file__).with_name("open_chart_equity.json").read_text())
+    return {int(seat): dict(hands) for seat, hands in payload["equity"].items()}

@@ -123,6 +123,7 @@ _TOOL_NAME_ALIASES = {
     "cbet_pressure": "cbet",
     "bluff_pressure": "bluff",
     "first_in_open_chart": "openchart",
+    "facing_open_defend": "defend",
 }
 
 _POPULATION_NAME_ALIASES = {

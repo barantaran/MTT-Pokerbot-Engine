@@ -5,7 +5,14 @@ from dataclasses import dataclass, replace
 from typing import Any, Dict, Iterable, Mapping, Protocol
 
 from engine.icm import calculate_exact_icm
-from engine.open_charts import DEFAULT_OPEN_CHARTS, chart_seat, expand_charts, hand_key
+from engine.open_charts import (
+    DEFAULT_OPEN_CHARTS,
+    chart_seat,
+    expand_charts,
+    hand_key,
+    open_chart_equity,
+    opener_seat,
+)
 
 try:
     from treys import Card
@@ -1150,7 +1157,7 @@ class FirstInOpenChartTool:
             return context
         if context.max_raise_extra < max(1, context.min_raise) or context.open_size <= 0:
             return context
-        hand = self._hand(game_state.get("hole_cards"))
+        hand = _hand_key(game_state.get("hole_cards"))
         if hand is None:
             return context
 
@@ -1176,17 +1183,115 @@ class FirstInOpenChartTool:
             }
         )
 
-    def _hand(self, raw_cards: Any) -> str | None:
-        if Card is None:
-            return None
-        try:
-            first, second = (int(card) for card in raw_cards)
-            return hand_key(
-                Card.get_rank_int(first), Card.get_suit_int(first),
-                Card.get_rank_int(second), Card.get_suit_int(second),
-            )
-        except (TypeError, ValueError):
-            return None
+
+class FacingOpenDefendTool:
+    """Answer one preflop open-raise from calculated equity.
+
+    The equity thresholds measure the hand against every player left as a
+    random-hand caller: heads-up the big blind calls 92% of hands, and with
+    players behind the cutoff folds queens to an early open. Here the hand is
+    measured against the opener's range (the opening chart of their seat):
+    re-raise for value above ``value_equity``, call when the equity the hand
+    can realise covers the pot odds, otherwise fold. A hand realises less of
+    its equity out of position and the weaker it is (``realization_slope``).
+    """
+
+    name = "facing_open_defend"
+
+    def __init__(
+        self,
+        *,
+        priority: int = 26,
+        enabled: bool = True,
+        value_equity: float = 0.60,
+        realization_in_position: float = 1.0,
+        realization_out_of_position: float = 0.85,
+        realization_slope: float = 1.2,
+        margin_per_player_behind: float = 0.04,
+        reraise_multiple_in_position: float = 3.0,
+        reraise_multiple_out_of_position: float = 3.5,
+        jam_stack_fraction: float = 0.33,
+        pressure_weight: float = 0.10,
+    ):
+        self.priority = int(priority)
+        self.enabled = bool(enabled)
+        self.value_equity = float(value_equity)
+        self.realization_in_position = float(realization_in_position)
+        self.realization_out_of_position = float(realization_out_of_position)
+        # Share of equity realised at 50% equity; it falls by ``slope`` per
+        # point of equity below that.
+        self.realization_slope = max(0.0, float(realization_slope))
+        self.margin_per_player_behind = max(0.0, float(margin_per_player_behind))
+        self.reraise_multiple_in_position = float(reraise_multiple_in_position)
+        self.reraise_multiple_out_of_position = float(reraise_multiple_out_of_position)
+        # A re-raise that would put in more than this share of the stack is a jam.
+        self.jam_stack_fraction = float(jam_stack_fraction)
+        self.pressure_weight = max(0.0, float(pressure_weight))
+
+    def apply(self, context: DecisionContext, game_state: Mapping[str, Any]) -> DecisionContext:
+        if not self.enabled or context.forced_action is not None:
+            return context
+        if context.street != 0 or context.spot_type not in {"srp", "single_raised"} or context.call_amount <= 0:
+            return context
+        seat = opener_seat(game_state)
+        hand = _hand_key(game_state.get("hole_cards"))
+        if seat is None or hand is None:
+            return context
+        equity = open_chart_equity().get(seat, {}).get(hand)
+        if equity is None:
+            return context
+
+        # In the blinds the hero plays the hand out of position, except big
+        # blind against a small-blind open.
+        in_position = context.position not in {"SB", "BB"} or (context.position == "BB" and seat == 1)
+        realization = self.realization_in_position if in_position else self.realization_out_of_position
+        realization = max(0.4, realization - self.realization_slope * max(0.0, 0.5 - equity))
+        players_behind = max(0, context.active_players - 2) if context.position != "BB" else 0
+        pressure = context.payout_pressure * self.pressure_weight
+        call_needs = (
+            context.call_amount / float(context.pot_size + context.call_amount)
+            + players_behind * self.margin_per_player_behind
+            + pressure
+        )
+
+        action, amount = "fold", 0
+        can_raise = context.max_raise_extra >= max(1, context.min_raise)
+        if equity >= self.value_equity + pressure and can_raise:
+            # The open's size is what the hero owes plus the blind already posted.
+            posted = {"BB": context.big_blind, "SB": context.big_blind // 2}.get(context.position, 0)
+            open_to = context.call_amount + posted
+            multiple = self.reraise_multiple_in_position if in_position else self.reraise_multiple_out_of_position
+            raise_by = max(context.min_raise, int(open_to * multiple) - open_to)
+            if context.call_amount + raise_by > context.stack_size * self.jam_stack_fraction:
+                raise_by = context.max_raise_extra
+            action, amount = "raise", min(context.max_raise_extra, raise_by)
+        elif equity * realization >= call_needs or context.call_amount >= context.stack_size and equity >= call_needs:
+            action = "call"
+        return context.with_forced_action(action, amount).with_tool_event(
+            {
+                "tool": self.name,
+                "decision": action,
+                "hand": hand,
+                "opener_seat": seat,
+                "equity": equity,
+                "call_needs": round(call_needs, 4),
+                "in_position": in_position,
+                "amount": amount,
+            }
+        )
+
+
+def _hand_key(raw_cards: Any) -> str | None:
+    if Card is None:
+        return None
+    try:
+        first, second = (int(card) for card in raw_cards)
+        return hand_key(
+            Card.get_rank_int(first), Card.get_suit_int(first),
+            Card.get_rank_int(second), Card.get_suit_int(second),
+        )
+    except (TypeError, ValueError):
+        return None
 
 
 TOOL_REGISTRY = {
@@ -1206,6 +1311,8 @@ TOOL_REGISTRY = {
     "BluffPressureTool": BluffPressureTool,
     "first_in_open_chart": FirstInOpenChartTool,
     "FirstInOpenChartTool": FirstInOpenChartTool,
+    "facing_open_defend": FacingOpenDefendTool,
+    "FacingOpenDefendTool": FacingOpenDefendTool,
 }
 
 
