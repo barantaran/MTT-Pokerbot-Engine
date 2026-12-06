@@ -1334,22 +1334,27 @@ class FacingOpenDefendTool:
         return min(context.max_raise_extra, raise_by)
 
     def _opener_fold_rate(self, game_state: Mapping[str, Any]) -> float:
+        # Two-level Beta shrinkage: the table's fold-to-3-bet rate moves the
+        # default, then the opener's own rate moves the table read. Each prior
+        # counts as faced_three_bet_full observations, so short samples move
+        # the read only part of the way.
         rate = self.fold_to_three_bet
-        stats = game_state.get("opponent_stats")
-        if isinstance(stats, Mapping):
-            try:
-                faced = float(stats.get("faced_three_bet_count", 0) or 0)
-                observed = float(stats.get("fold_to_three_bet_rate", 0.0) or 0.0)
-            except (TypeError, ValueError):
-                faced = 0.0
-            # Beta shrinkage: the default counts as faced_three_bet_full
-            # observations, so ten hands move the read only part of the way
-            # and the estimate keeps converging as the sample grows.
-            observed = max(0.0, min(0.95, observed))
-            faced = max(0.0, faced)
-            prior = self.faced_three_bet_full
-            rate = (rate * prior + observed * faced) / (prior + faced) if prior + faced > 0 else rate
+        for key in ("table_stats", "opponent_stats"):
+            rate = self._shrunk_fold_rate(rate, game_state.get(key))
         return rate
+
+    def _shrunk_fold_rate(self, prior_rate: float, stats: Any) -> float:
+        if not isinstance(stats, Mapping):
+            return prior_rate
+        try:
+            faced = max(0.0, float(stats.get("faced_three_bet_count", 0) or 0))
+            observed = max(0.0, min(0.95, float(stats.get("fold_to_three_bet_rate", 0.0) or 0.0)))
+        except (TypeError, ValueError):
+            return prior_rate
+        prior = self.faced_three_bet_full
+        if prior + faced <= 0:
+            return prior_rate
+        return (prior_rate * prior + observed * faced) / (prior + faced)
 
     def _choose_by_ev(
         self, context, game_state, hand, seat, equity, realization, in_position,

@@ -85,6 +85,13 @@ class DefendByEvTests(unittest.TestCase):
         self.assertActions(self.ev, ten_hands, {"7s2d": "fold", "Ts9s": "raise"})
         self.assertActions(self.ev, dict(BB_VS_BTN, **opener(0.75, faced=1)), {"Ts9s": "call"})
 
+    def test_a_table_that_rarely_folds_to_three_bets_gets_value_only(self):
+        # The table read is the prior for an opener with no sample of their own.
+        sticky_table = dict(BB_VS_BTN, table_stats={"faced_three_bet_count": 60, "fold_to_three_bet_rate": 0.10})
+        self.assertActions(self.ev, sticky_table, {"7s7d": "call", "As9s": "call", "KsKd": "raise"})
+        folding_table = dict(BB_VS_BTN, table_stats={"faced_three_bet_count": 60, "fold_to_three_bet_rate": 0.60})
+        self.assertActions(self.ev, folding_table, {"KsJd": "raise", "7s7d": "raise"})
+
     def test_continuing_hands_are_kept_without_stats(self):
         # Without stats EV mode changes which continuing hands re-raise, not
         # how many continue.
