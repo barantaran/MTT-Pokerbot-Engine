@@ -76,6 +76,17 @@ class LimpedPotTests(unittest.TestCase):
     def test_short_stack_raise_is_all_in(self):
         self.assertEqual(self.new.get_action(state("AsAd", stack_size=900)), ("raise", 800))
 
+    def test_ev_raise_goes_bigger_against_a_table_of_callers(self):
+        ev = bot(f"{DEFEND}_limpev")
+        callers = {"sample_quality": 1.0, "vpip": 0.16, "pfr": 0.06, "preflop_call_rate": 0.11}
+        raisers = {"sample_quality": 1.0, "vpip": 0.22, "pfr": 0.18, "preflop_call_rate": 0.05}
+        # No sample or a table of raisers: the open size plus the limp.
+        self.assertEqual(ev.get_action(state("AsAd")), ("raise", 220))
+        self.assertEqual(ev.get_action(state("AsAd", table_stats=raisers)), ("raise", 220))
+        # Callers do not fold: twice the limped money on top of the open.
+        self.assertEqual(ev.get_action(state("AsAd", table_stats=callers)), ("raise", 320))
+        self.assertEqual(ev.get_action(state("7s2d", table_stats=callers)), ("fold", 0))
+
     def test_other_spots_are_left_alone(self):
         for spot in (
             dict(preflop_spot_type="srp", call_amount=250, pot_size=400, opponent_position="UTG"),

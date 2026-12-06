@@ -1242,7 +1242,7 @@ class FacingOpenDefendTool:
         hand = _hand_key(game_state.get("hole_cards"))
         if seat is None or hand is None:
             return context
-        posted = self._posted(context, game_state)
+        posted = _posted_chips(context, game_state)
         if facing_all_in and posted > context.big_blind:
             # The hero raised and was moved all in on: a re-raise range, for
             # which the tightest opening chart stands in.
@@ -1294,14 +1294,6 @@ class FacingOpenDefendTool:
             }
         )
 
-    def _posted(self, context: DecisionContext, game_state: Mapping[str, Any]) -> int:
-        """Chips the hero already has in front: ``current_bet`` when the caller
-        gives it, else the blind of the hero's position."""
-
-        try:
-            return max(0, int(game_state["current_bet"]))
-        except (KeyError, TypeError, ValueError):
-            return {"BB": context.big_blind, "SB": context.big_blind // 2}.get(context.position, 0)
 
 
 class LimpedPotTool:
@@ -1331,9 +1323,30 @@ class LimpedPotTool:
         call_margin_per_player_behind: float = 0.04,
         jam_below_bb: float = 12.0,
         pressure_weight: float = 0.10,
+        raise_by_ev: bool = False,
+        limper_fold_rate: float = 0.35,
+        passive_limper_fold_rate: float = 0.10,
+        behind_fold_rate: float = 0.90,
+        continue_equity_shift: float = 0.20,
+        passive_size_boost: float = 1.0,
+        min_raise_ev_bb: float = 1.0,
+        sample_quality_min: float = 0.35,
     ):
         self.priority = int(priority)
         self.enabled = bool(enabled)
+        # With raise_by_ev the raise is chosen by its EV instead of the
+        # equity line: chance everyone folds x pot + the called case. How
+        # often a limper folds to the raise comes from the table's stats.
+        self.raise_by_ev = bool(raise_by_ev)
+        self.limper_fold_rate = max(0.0, min(1.0, float(limper_fold_rate)))
+        self.passive_limper_fold_rate = max(0.0, min(1.0, float(passive_limper_fold_rate)))
+        self.behind_fold_rate = max(0.0, min(1.0, float(behind_fold_rate)))
+        # A limper who folds part of the range continues with the better part.
+        self.continue_equity_shift = max(0.0, float(continue_equity_shift))
+        # Against limpers who do not fold, raise this much more of the limped money.
+        self.passive_size_boost = max(0.0, float(passive_size_boost))
+        self.min_raise_ev_bb = float(min_raise_ev_bb)
+        self.sample_quality_min = max(0.0, min(1.0, float(sample_quality_min)))
         self.raise_equity = float(raise_equity)
         self.raise_margin_per_player_behind = max(0.0, float(raise_margin_per_player_behind))
         self.out_of_position_margin = max(0.0, float(out_of_position_margin))
@@ -1376,14 +1389,32 @@ class LimpedPotTool:
 
         action, amount = ("call", 0) if context.call_amount <= 0 else ("fold", 0)
         can_raise = context.max_raise_extra >= max(1, context.min_raise)
-        if equity >= raise_needs and can_raise:
-            # Raise to the open size plus the limped money.
-            raise_by = max(context.min_raise, context.open_size + limped - context.call_amount)
-            if context.stack_bb < self.jam_below_bb:
-                raise_by = context.max_raise_extra
-            action, amount = "raise", min(context.max_raise_extra, raise_by)
+        base = self.realization_in_position if in_position else self.realization_out_of_position
+        passive = _table_call_share(game_state, self.sample_quality_min) if self.raise_by_ev else 0.0
+        # Raise to the open size plus the limped money, more against callers.
+        raise_by = max(
+            context.min_raise,
+            context.open_size + int(limped * (1.0 + passive * self.passive_size_boost)) - context.call_amount,
+        )
+        if context.stack_bb < self.jam_below_bb:
+            raise_by = context.max_raise_extra
+        raise_by = min(context.max_raise_extra, raise_by)
+        raise_ev = None
+        if self.raise_by_ev and can_raise:
+            limper_folds = self.limper_fold_rate + passive * (self.passive_limper_fold_rate - self.limper_fold_rate)
+            all_fold = limper_folds ** limpers * self.behind_fold_rate ** players_behind
+            called_equity = equity - self.continue_equity_shift * limper_folds
+            realization = max(0.4, base - self.realization_slope * max(0.0, 0.5 - called_equity))
+            invested = context.call_amount + raise_by
+            caller_adds = max(0, _posted_chips(context, game_state) + invested - context.big_blind)
+            called_ev = realization * called_equity * (context.pot_size + invested + caller_adds) - invested
+            raise_ev = all_fold * context.pot_size + (1.0 - all_fold) * called_ev - pressure * invested
+            wants_raise = raise_ev >= self.min_raise_ev_bb * context.big_blind
+        else:
+            wants_raise = equity >= raise_needs and can_raise
+        if wants_raise:
+            action, amount = "raise", raise_by
         elif context.call_amount > 0:
-            base = self.realization_in_position if in_position else self.realization_out_of_position
             realization = max(0.4, base - self.realization_slope * max(0.0, 0.5 - equity))
             call_needs = (
                 context.call_amount / float(context.pot_size + context.call_amount)
@@ -1402,9 +1433,41 @@ class LimpedPotTool:
                 "raise_needs": round(raise_needs, 4),
                 "limpers": limpers,
                 "players_behind": players_behind,
+                "passive": round(passive, 3),
+                "raise_ev": None if raise_ev is None else round(raise_ev, 1),
                 "amount": amount,
             }
         )
+
+
+def _posted_chips(context: DecisionContext, game_state: Mapping[str, Any]) -> int:
+    """Chips the hero already has in front: ``current_bet`` when the caller
+    gives it, else the blind of the hero's position."""
+
+    try:
+        return max(0, int(game_state["current_bet"]))
+    except (KeyError, TypeError, ValueError):
+        return {"BB": context.big_blind, "SB": context.big_blind // 2}.get(context.position, 0)
+
+
+def _table_call_share(game_state: Mapping[str, Any], sample_quality_min: float) -> float:
+    """How passive the table has been preflop, 0..1: the share of its voluntary
+    hands that were calls, scaled by the sample. 0 without a usable sample."""
+
+    stats = game_state.get("table_stats")
+    if not isinstance(stats, Mapping):
+        return 0.0
+    try:
+        quality = max(0.0, min(1.0, float(stats.get("sample_quality", 0.0) or 0.0)))
+        vpip = float(stats.get("vpip", 0.0) or 0.0)
+        calls = float(stats.get("preflop_call_rate", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    if quality < sample_quality_min or vpip <= 0:
+        return 0.0
+    # A table of raisers calls with about a quarter of its hands, one of
+    # callers with 60% and more.
+    return max(0.0, min(1.0, (calls / vpip - 0.25) / 0.35)) * quality
 
 
 def _hand_key(raw_cards: Any) -> str | None:
