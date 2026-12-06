@@ -336,6 +336,9 @@ class Table:
                         # bots read the precomputed `position` below instead.
                         "button_seat": self.button_idx,
                         "call_amount": call_amount,
+                        # Chips the player already has in front this round (a posted
+                        # blind or an earlier raise): tells an open from a re-raise.
+                        "current_bet": player.current_bet,
                         "min_raise": min_raise,
                         "blinds": blinds,
                         "active_players": self._active_players_count(),

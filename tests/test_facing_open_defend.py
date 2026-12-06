@@ -76,6 +76,27 @@ class FacingOpenDefendTests(unittest.TestCase):
         short = dict(stack_size=1200)
         self.assertEqual(self.defend.get_action(state("AsAd", **CO_VS_UTG, **short)), ("raise", 950))
 
+    def test_an_open_jam_is_called_on_pot_odds(self):
+        # A 15 BB jam from under the gun, three players behind the hero.
+        # Without the tool every hand is folded, aces included.
+        jam = dict(position="CO", opener="UTG", players=4, call=1500, pot_size=1650,
+                   min_raise=1500, preflop_spot_type="all_in_pressure")
+        self.assertEqual(self.chart.get_action(state("AsAd", **jam))[0], "fold")
+        for hand in ("AsAd", "KsKd", "AsKd"):
+            self.assertEqual(self.defend.get_action(state(hand, **jam)), ("call", 0), hand)
+        self.assertEqual(self.defend.get_action(state("AsJd", **jam)), ("fold", 0))
+
+    def test_a_rejam_over_the_heros_open_is_called_tighter(self):
+        # The button's opening chart is wide, but a jam over the hero's raise
+        # is not an open: KJo calls a button open-jam, not a button re-jam.
+        open_jam = dict(position="BB", opener="BTN", players=2, call=1400, pot_size=1650,
+                        min_raise=1400, preflop_spot_type="all_in_pressure", current_bet=100)
+        rejam = dict(position="CO", opener="BTN", players=2, call=1250, pot_size=1900,
+                     min_raise=1250, preflop_spot_type="all_in_pressure", current_bet=250)
+        self.assertEqual(self.defend.get_action(state("KsJd", **open_jam))[0], "call")
+        self.assertEqual(self.defend.get_action(state("KsJd", **rejam))[0], "fold")
+        self.assertEqual(self.defend.get_action(state("AsKd", **rejam))[0], "call")
+
     def test_other_spots_are_left_alone(self):
         for spot in (
             dict(preflop_spot_type="three_bet", call=700, pot_size=1200),

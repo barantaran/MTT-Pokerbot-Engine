@@ -1191,6 +1191,7 @@ class FacingOpenDefendTool:
     random-hand caller: heads-up the big blind calls 92% of hands, and with
     players behind the cutoff folds queens to an early open. Here the hand is
     measured against the opener's range (the opening chart of their seat):
+    call an all-in when the equity covers the pot odds; against a normal open
     re-raise for value above ``value_equity``, call when the equity the hand
     can realise covers the pot odds, otherwise fold. A hand realises less of
     its equity out of position and the weaker it is (``realization_slope``).
@@ -1231,12 +1232,20 @@ class FacingOpenDefendTool:
     def apply(self, context: DecisionContext, game_state: Mapping[str, Any]) -> DecisionContext:
         if not self.enabled or context.forced_action is not None:
             return context
-        if context.street != 0 or context.spot_type not in {"srp", "single_raised"} or context.call_amount <= 0:
+        if context.street != 0 or context.call_amount <= 0:
+            return context
+        facing_all_in = context.spot_type in {"all_in_pressure", "allin"}
+        if not facing_all_in and context.spot_type not in {"srp", "single_raised"}:
             return context
         seat = opener_seat(game_state)
         hand = _hand_key(game_state.get("hole_cards"))
         if seat is None or hand is None:
             return context
+        posted = self._posted(context, game_state)
+        if facing_all_in and posted > context.big_blind:
+            # The hero raised and was moved all in on: a re-raise range, for
+            # which the tightest opening chart stands in.
+            seat = 8
         equity = open_chart_equity().get(seat, {}).get(hand)
         if equity is None:
             return context
@@ -1256,9 +1265,12 @@ class FacingOpenDefendTool:
 
         action, amount = "fold", 0
         can_raise = context.max_raise_extra >= max(1, context.min_raise)
-        if equity >= self.value_equity + pressure and can_raise:
-            # The open's size is what the hero owes plus the blind already posted.
-            posted = {"BB": context.big_blind, "SB": context.big_blind // 2}.get(context.position, 0)
+        if facing_all_in:
+            # Called all-in chips see all five cards: the full equity counts.
+            if equity >= call_needs:
+                action = "call"
+        elif equity >= self.value_equity + pressure and can_raise:
+            # The open's size is what the hero owes plus what is already posted.
             open_to = context.call_amount + posted
             multiple = self.reraise_multiple_in_position if in_position else self.reraise_multiple_out_of_position
             raise_by = max(context.min_raise, int(open_to * multiple) - open_to)
@@ -1276,9 +1288,19 @@ class FacingOpenDefendTool:
                 "equity": equity,
                 "call_needs": round(call_needs, 4),
                 "in_position": in_position,
+                "facing_all_in": facing_all_in,
                 "amount": amount,
             }
         )
+
+    def _posted(self, context: DecisionContext, game_state: Mapping[str, Any]) -> int:
+        """Chips the hero already has in front: ``current_bet`` when the caller
+        gives it, else the blind of the hero's position."""
+
+        try:
+            return max(0, int(game_state["current_bet"]))
+        except (KeyError, TypeError, ValueError):
+            return {"BB": context.big_blind, "SB": context.big_blind // 2}.get(context.position, 0)
 
 
 def _hand_key(raw_cards: Any) -> str | None:
