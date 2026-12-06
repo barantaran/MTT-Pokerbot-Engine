@@ -1160,7 +1160,10 @@ class FirstInOpenChartTool:
         jam = context.stack_bb < self.jam_below_bb
         amount = 0
         if in_chart:
-            amount = context.max_raise_extra if jam else min(context.max_raise_extra, context.open_size)
+            # The engine adds a raise amount on top of the call, so opening
+            # *to* the open size means raising by the difference.
+            raise_by = max(context.min_raise, context.open_size - context.call_amount)
+            amount = context.max_raise_extra if jam else min(context.max_raise_extra, raise_by)
         forced = context.with_forced_action("raise" if in_chart else "fold", amount)
         return forced.with_tool_event(
             {

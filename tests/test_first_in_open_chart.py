@@ -49,7 +49,8 @@ class FirstInOpenChartTests(unittest.TestCase):
         # reaches its raise line.
         for hand in ("AsAd", "QsQc", "AhKh", "AsKd"):
             self.assertEqual(self.champion.get_action(state(hand, 9))[0], "fold", hand)
-            self.assertEqual(self.chart.get_action(state(hand, 9)), ("raise", 250), hand)
+            # Raise by 1.5 BB on top of the 1 BB call: an open to 2.5 BB.
+            self.assertEqual(self.chart.get_action(state(hand, 9)), ("raise", 150), hand)
 
     def test_trash_folds(self):
         self.assertEqual(self.chart.get_action(state("7s2d", 9)), ("fold", 0))
