@@ -138,3 +138,28 @@ def open_chart_equity() -> dict[int, dict[str, float]]:
 
     payload = json.loads(Path(__file__).with_name("open_chart_equity.json").read_text())
     return {int(seat): dict(hands) for seat, hands in payload["equity"].items()}
+
+
+@lru_cache(maxsize=1)
+def _top_range_table() -> tuple[tuple[float, ...], dict[float, dict[str, float]]]:
+    payload = json.loads(Path(__file__).with_name("top_range_equity.json").read_text())
+    table = {float(width): dict(hands) for width, hands in payload["equity"].items()}
+    return tuple(sorted(table)), table
+
+
+def top_range_equity(hand: str, width: float) -> float | None:
+    """All-in equity of ``hand`` against the top ``width`` share of hands
+    (built by engine/build_top_range_equity.py), interpolated between the
+    built widths and clamped to their span."""
+
+    widths, table = _top_range_table()
+    width = max(widths[0], min(widths[-1], float(width)))
+    upper = next(w for w in widths if w >= width)
+    lower = max((w for w in widths if w <= width), default=upper)
+    low_eq, high_eq = table[lower].get(hand), table[upper].get(hand)
+    if low_eq is None or high_eq is None:
+        return None
+    if upper == lower:
+        return low_eq
+    share = (width - lower) / (upper - lower)
+    return low_eq + share * (high_eq - low_eq)

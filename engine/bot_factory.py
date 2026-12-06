@@ -125,6 +125,7 @@ _TOOL_NAME_ALIASES = {
     "first_in_open_chart": "openchart",
     "facing_open_defend": "defend",
     "limped_pot": "limp",
+    "facing_reraise": "vs3bet",
 }
 
 _POPULATION_NAME_ALIASES = {

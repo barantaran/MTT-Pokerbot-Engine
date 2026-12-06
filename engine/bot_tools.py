@@ -13,6 +13,7 @@ from engine.open_charts import (
     hand_key,
     open_chart_equity,
     opener_seat,
+    top_range_equity,
 )
 
 try:
@@ -1440,6 +1441,191 @@ class LimpedPotTool:
         )
 
 
+class FacingReraiseTool:
+    """Answer a preflop re-raise (3-bet, 4-bet, or a jam over the hero's
+    raise) from calculated equity.
+
+    The re-raiser's range is the top X% of hands. X comes from the spot
+    (``three_bet_width``, ``four_bet_width``; a jam is wider the shorter the
+    jammer: ``jam_width_bb`` / jam size in BB) and moves toward the
+    re-raiser's own observed 3-bet rate as their sample grows.
+
+    Facing an all-in: call when equity covers the pot odds. Otherwise, with a
+    stack short enough to jam, compare jam EV (their folds win the pot, their
+    continues are the top ``continue_share`` of the range), call EV (realised
+    equity times the pot) and fold. Deeper, re-raise above ``value_equity``,
+    call when realised equity covers the pot odds, else fold.
+    """
+
+    name = "facing_reraise"
+
+    def __init__(
+        self,
+        *,
+        priority: int = 24,
+        enabled: bool = True,
+        three_bet_width: float = 0.11,
+        four_bet_width: float = 0.035,
+        three_bet_bluff_share: float = 0.30,
+        four_bet_bluff_share: float = 0.15,
+        bluff_proxy_width: float = 0.40,
+        five_bet_width: float = 0.02,
+        jam_width_bb: float = 2.7,
+        continue_share: float = 0.70,
+        four_bet_continue_share: float = 0.90,
+        value_equity: float = 0.60,
+        jam_below_bb: float = 45.0,
+        realization_in_position: float = 0.95,
+        realization_out_of_position: float = 0.80,
+        realization_slope: float = 1.2,
+        margin_per_player_behind: float = 0.04,
+        reraise_multiple: float = 2.3,
+        pressure_weight: float = 0.10,
+        stats_weight: float = 1.0,
+        sample_quality_min: float = 0.35,
+    ):
+        self.priority = int(priority)
+        self.enabled = bool(enabled)
+        self.three_bet_width = float(three_bet_width)
+        self.four_bet_width = float(four_bet_width)
+        self.five_bet_width = float(five_bet_width)
+        # A re-raise range is value (the top of it) plus bluffs; the hero's
+        # equity against the bluffs is taken as equity against a wide range.
+        self.three_bet_bluff_share = max(0.0, min(0.9, float(three_bet_bluff_share)))
+        self.four_bet_bluff_share = max(0.0, min(0.9, float(four_bet_bluff_share)))
+        self.bluff_proxy_width = float(bluff_proxy_width)
+        self.jam_width_bb = max(0.0, float(jam_width_bb))
+        # Share of the value part of a 3-bet (4-bet) range that calls a jam (bluffs fold), before the chips
+        # the re-raiser already committed (their bet / their stack) add to it.
+        self.continue_share = max(0.05, min(1.0, float(continue_share)))
+        self.four_bet_continue_share = max(0.05, min(1.0, float(four_bet_continue_share)))
+        self.value_equity = float(value_equity)
+        self.jam_below_bb = max(0.0, float(jam_below_bb))
+        self.realization_in_position = float(realization_in_position)
+        self.realization_out_of_position = float(realization_out_of_position)
+        self.realization_slope = max(0.0, float(realization_slope))
+        self.margin_per_player_behind = max(0.0, float(margin_per_player_behind))
+        self.reraise_multiple = max(2.0, float(reraise_multiple))
+        self.pressure_weight = max(0.0, float(pressure_weight))
+        self.stats_weight = max(0.0, min(1.0, float(stats_weight)))
+        self.sample_quality_min = max(0.0, min(1.0, float(sample_quality_min)))
+
+    def _width(self, context: DecisionContext, game_state: Mapping[str, Any], facing_all_in: bool, posted: int) -> float:
+        if facing_all_in:
+            jam_bb = (context.call_amount + posted) / float(max(1, context.big_blind))
+            width = self.jam_width_bb / max(1.0, jam_bb)
+        elif context.spot_type == "three_bet":
+            width = self.three_bet_width
+        elif context.spot_type == "four_bet":
+            width = self.four_bet_width
+        else:
+            width = self.five_bet_width
+        stats = game_state.get("opponent_stats")
+        if isinstance(stats, Mapping) and context.spot_type == "three_bet":
+            try:
+                quality = max(0.0, min(1.0, float(stats.get("sample_quality", 0.0) or 0.0)))
+                observed = float(stats.get("three_bet_rate", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                quality = 0.0
+            if quality >= self.sample_quality_min and observed > 0:
+                observed = max(0.02, min(0.30, observed))
+                width += self.stats_weight * quality * (observed - width)
+        return max(0.02, min(0.40, width))
+
+    def apply(self, context: DecisionContext, game_state: Mapping[str, Any]) -> DecisionContext:
+        if not self.enabled or context.forced_action is not None:
+            return context
+        if context.street != 0 or context.call_amount <= 0:
+            return context
+        posted = _posted_chips(context, game_state)
+        facing_all_in = context.spot_type in {"all_in_pressure", "allin"}
+        if facing_all_in:
+            # Only a jam over the hero's own raise; open-jams are facing_open_defend's.
+            if posted <= context.big_blind:
+                return context
+        elif context.spot_type not in {"three_bet", "four_bet", "five_bet_plus"}:
+            return context
+        hand = _hand_key(game_state.get("hole_cards"))
+        if hand is None:
+            return context
+        width = self._width(context, game_state, facing_all_in, posted)
+        if facing_all_in:
+            bluffs = 0.0
+        elif context.spot_type == "three_bet":
+            bluffs = self.three_bet_bluff_share
+        else:
+            bluffs = self.four_bet_bluff_share
+        value_width = width * (1.0 - bluffs)
+        value_equity = top_range_equity(hand, value_width)
+        bluff_equity = top_range_equity(hand, self.bluff_proxy_width)
+        if value_equity is None or bluff_equity is None:
+            return context
+        equity = (1.0 - bluffs) * value_equity + bluffs * bluff_equity
+
+        aggressor = str(game_state.get("opponent_position") or "")
+        in_position = context.position not in {"SB", "BB"} and aggressor in {"SB", "BB"} or (
+            context.position == "BB" and aggressor == "SB"
+        )
+        realization = self.realization_in_position if in_position else self.realization_out_of_position
+        realization = max(0.4, realization - self.realization_slope * max(0.0, 0.5 - equity))
+        players_behind = max(0, context.active_players - 2)
+        pressure = context.payout_pressure * self.pressure_weight
+        pot_odds = context.call_amount / float(context.pot_size + context.call_amount)
+        call_needs = pot_odds + players_behind * self.margin_per_player_behind + pressure
+        big_blind = float(max(1, context.big_blind))
+        can_raise = context.max_raise_extra >= max(1, context.min_raise)
+
+        action, amount, jam_ev, call_ev = "fold", 0, None, None
+        if facing_all_in or context.call_amount >= context.stack_size:
+            if equity >= call_needs:
+                action = "call"
+        elif context.stack_size / big_blind <= self.jam_below_bb:
+            # Chips the hero adds by jamming, and what the re-raiser can match.
+            stack = float(context.stack_size)
+            opponent_left = float(game_state.get("opponent_stack_size") or stack)
+            villain_adds = min(stack - context.call_amount, opponent_left)
+            their_bet = float(context.call_amount + posted)
+            committed = their_bet / max(1.0, their_bet + opponent_left)
+            base_share = self.continue_share if context.spot_type == "three_bet" else self.four_bet_continue_share
+            continue_share = min(1.0, base_share + committed)
+            continue_equity = top_range_equity(hand, value_width * continue_share) or value_equity
+            fold_share = 1.0 - (1.0 - bluffs) * continue_share
+            pot = float(context.pot_size)
+            jam_ev = fold_share * pot + (1.0 - fold_share) * (
+                continue_equity * (pot + context.call_amount + villain_adds + (stack - context.call_amount)) - stack
+            )
+            jam_ev -= pressure * stack
+            call_ev = realization * equity * (pot + context.call_amount) - context.call_amount
+            call_ev -= (call_needs - pot_odds) * (pot + context.call_amount)
+            if can_raise and jam_ev > max(0.0, call_ev):
+                action, amount = "raise", context.max_raise_extra
+            elif call_ev > 0:
+                action = "call"
+        elif equity >= self.value_equity + pressure and can_raise:
+            raise_to = (context.call_amount + posted) * self.reraise_multiple
+            raise_by = max(context.min_raise, int(raise_to - posted - context.call_amount))
+            if context.call_amount + raise_by > context.stack_size * 0.4:
+                raise_by = context.max_raise_extra
+            action, amount = "raise", min(context.max_raise_extra, raise_by)
+        elif equity * realization >= call_needs:
+            action = "call"
+        return context.with_forced_action(action, amount).with_tool_event(
+            {
+                "tool": self.name,
+                "decision": action,
+                "hand": hand,
+                "range_width": round(width, 4),
+                "equity": round(equity, 4),
+                "call_needs": round(call_needs, 4),
+                "jam_ev_bb": None if jam_ev is None else round(jam_ev / big_blind, 2),
+                "call_ev_bb": None if call_ev is None else round(call_ev / big_blind, 2),
+                "in_position": in_position,
+                "facing_all_in": facing_all_in,
+                "amount": amount,
+            }
+        )
+
+
 def _posted_chips(context: DecisionContext, game_state: Mapping[str, Any]) -> int:
     """Chips the hero already has in front: ``current_bet`` when the caller
     gives it, else the blind of the hero's position."""
@@ -1504,6 +1690,8 @@ TOOL_REGISTRY = {
     "FacingOpenDefendTool": FacingOpenDefendTool,
     "limped_pot": LimpedPotTool,
     "LimpedPotTool": LimpedPotTool,
+    "facing_reraise": FacingReraiseTool,
+    "FacingReraiseTool": FacingReraiseTool,
 }
 
 
