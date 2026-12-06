@@ -17,6 +17,9 @@ class TableStatsTracker:
         self._preflop_call_hands: Set[PlayerHandKey] = set()
         self._three_bet_opportunity_hands: Set[PlayerHandKey] = set()
         self._three_bet_hands: Set[PlayerHandKey] = set()
+        # Openers who faced a 3-bet, and those of them who folded to it.
+        self._faced_three_bet_hands: Set[PlayerHandKey] = set()
+        self._folded_to_three_bet_hands: Set[PlayerHandKey] = set()
         self._preflop_raise_count_by_hand: Dict[HandKey, int] = {}
         self._preflop_opener_by_hand: Dict[HandKey, str] = {}
         self._postflop_raise_count = 0
@@ -70,6 +73,10 @@ class TableStatsTracker:
             "pfr": self._rate(len(self._pfr_hands), player_hands),
             "preflop_call_rate": self._rate(len(self._preflop_call_hands), player_hands),
             "three_bet_rate": self._rate(len(self._three_bet_hands), three_bet_opportunities),
+            "faced_three_bet_count": len(self._faced_three_bet_hands),
+            "fold_to_three_bet_rate": self._rate(
+                len(self._folded_to_three_bet_hands), len(self._faced_three_bet_hands)
+            ),
             "postflop_aggression_factor": (
                 float(self._postflop_raise_count) / postflop_calls
                 if postflop_calls > 0
@@ -83,6 +90,7 @@ class TableStatsTracker:
         player = str(player or "")
         player_hands = {key for key in self._player_hands if key[3] == player}
         three_bet_opportunities = {key for key in self._three_bet_opportunity_hands if key[3] == player}
+        faced = {key for key in self._faced_three_bet_hands if key[3] == player}
 
         return {
             "hands_observed": len(player_hands),
@@ -97,6 +105,10 @@ class TableStatsTracker:
             "three_bet_rate": self._rate(
                 len({key for key in self._three_bet_hands if key[3] == player}),
                 len(three_bet_opportunities),
+            ),
+            "faced_three_bet_count": len(faced),
+            "fold_to_three_bet_rate": self._rate(
+                len({key for key in self._folded_to_three_bet_hands if key[3] == player}), len(faced)
             ),
             "sample_quality": min(1.0, len(player_hands) / 15.0),
         }
@@ -122,6 +134,15 @@ class TableStatsTracker:
         call_amount = int(event.get("call_amount", 0) or 0)
         if raise_count_before == 1 and call_amount > 0 and player != opener:
             self._three_bet_opportunity_hands.add(player_hand_key)
+        if (
+            raise_count_before == 2
+            and player == opener
+            and call_amount > 0
+            and player_hand_key not in self._faced_three_bet_hands
+        ):
+            self._faced_three_bet_hands.add(player_hand_key)
+            if action == "fold":
+                self._folded_to_three_bet_hands.add(player_hand_key)
         if action == "raise" and amount > 0:
             if raise_count_before == 0:
                 self._preflop_opener_by_hand[hand_key] = player

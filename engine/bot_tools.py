@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+from functools import lru_cache
 from dataclasses import dataclass, replace
 from typing import Any, Dict, Iterable, Mapping, Protocol
 
@@ -9,6 +10,7 @@ from engine.open_charts import (
     DEFAULT_OPEN_CHARTS,
     LIMP_SEAT,
     chart_seat,
+    combos,
     expand_charts,
     hand_key,
     open_chart_equity,
@@ -1215,9 +1217,30 @@ class FacingOpenDefendTool:
         reraise_multiple_out_of_position: float = 3.5,
         jam_stack_fraction: float = 0.33,
         pressure_weight: float = 0.10,
+        raise_by_ev: bool = False,
+        fold_to_three_bet: float = 0.50,
+        faced_three_bet_full: float = 8.0,
+        caller_fold_rate: float = 0.80,
+        behind_fold_rate: float = 0.90,
+        min_raise_ev_bb: float = 1.0,
+        four_bet_share: float = 0.15,
     ):
         self.priority = int(priority)
         self.enabled = bool(enabled)
+        # With raise_by_ev the re-raise is chosen by EV against calling and
+        # folding: everyone folds -> the pot; the opener continues with the
+        # top (1 - fold) of the range -> realised equity of the bigger pot.
+        # The opener's fold rate moves from ``fold_to_three_bet`` to their
+        # observed rate over ``faced_three_bet_full`` faced 3-bets.
+        self.raise_by_ev = bool(raise_by_ev)
+        self.fold_to_three_bet = max(0.0, min(0.95, float(fold_to_three_bet)))
+        self.faced_three_bet_full = max(1.0, float(faced_three_bet_full))
+        self.caller_fold_rate = max(0.0, min(1.0, float(caller_fold_rate)))
+        self.behind_fold_rate = max(0.0, min(1.0, float(behind_fold_rate)))
+        self.min_raise_ev_bb = float(min_raise_ev_bb)
+        # Share of the opener's continues that 4-bet all in: the hero then
+        # calls with equity against that top slice or loses the re-raise.
+        self.four_bet_share = max(0.0, min(1.0, float(four_bet_share)))
         self.value_equity = float(value_equity)
         self.realization_in_position = float(realization_in_position)
         self.realization_out_of_position = float(realization_out_of_position)
@@ -1267,10 +1290,16 @@ class FacingOpenDefendTool:
 
         action, amount = "fold", 0
         can_raise = context.max_raise_extra >= max(1, context.min_raise)
+        ev_detail: dict[str, Any] = {}
         if facing_all_in:
             # Called all-in chips see all five cards: the full equity counts.
             if equity >= call_needs:
                 action = "call"
+        elif self.raise_by_ev:
+            action, amount, ev_detail = self._choose_by_ev(
+                context, game_state, hand, seat, equity, realization, in_position,
+                posted, call_needs, pressure, can_raise,
+            )
         elif equity >= self.value_equity + pressure and can_raise:
             # The open's size is what the hero owes plus what is already posted.
             open_to = context.call_amount + posted
@@ -1292,8 +1321,87 @@ class FacingOpenDefendTool:
                 "in_position": in_position,
                 "facing_all_in": facing_all_in,
                 "amount": amount,
+                **ev_detail,
             }
         )
+
+    def _reraise_by(self, context: DecisionContext, posted: int, in_position: bool) -> int:
+        open_to = context.call_amount + posted
+        multiple = self.reraise_multiple_in_position if in_position else self.reraise_multiple_out_of_position
+        raise_by = max(context.min_raise, int(open_to * multiple) - open_to)
+        if context.call_amount + raise_by > context.stack_size * self.jam_stack_fraction:
+            raise_by = context.max_raise_extra
+        return min(context.max_raise_extra, raise_by)
+
+    def _opener_fold_rate(self, game_state: Mapping[str, Any]) -> float:
+        rate = self.fold_to_three_bet
+        stats = game_state.get("opponent_stats")
+        if isinstance(stats, Mapping):
+            try:
+                faced = float(stats.get("faced_three_bet_count", 0) or 0)
+                observed = float(stats.get("fold_to_three_bet_rate", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                faced = 0.0
+            weight = min(1.0, faced / self.faced_three_bet_full)
+            rate += weight * (max(0.0, min(0.95, observed)) - rate)
+        return rate
+
+    def _choose_by_ev(
+        self, context, game_state, hand, seat, equity, realization, in_position,
+        posted, call_needs, pressure, can_raise,
+    ) -> tuple[str, int, dict[str, Any]]:
+        pot = float(context.pot_size)
+        big_blind = float(max(1, context.big_blind))
+        pot_odds = context.call_amount / (pot + context.call_amount)
+        # Calling: realised equity of the pot, less the same margin the
+        # equity line asks for players still behind and payout pressure.
+        call_ev = realization * equity * (pot + context.call_amount) - context.call_amount
+        call_ev -= (call_needs - pot_odds) * (pot + context.call_amount)
+
+        raise_ev = None
+        raise_by = 0
+        if can_raise:
+            raise_by = self._reraise_by(context, posted, in_position)
+            invested = float(context.call_amount + raise_by)
+            open_to = context.call_amount + posted
+            callers = max(0, round((pot - 1.5 * big_blind - open_to) / float(max(1, open_to))))
+            # Still to act: everyone left but the hero, the opener and the callers.
+            behind = 0 if context.position == "BB" else max(0, context.active_players - 2 - callers)
+            opener_fold = self._opener_fold_rate(game_state)
+            all_fold = opener_fold * self.caller_fold_rate**callers * self.behind_fold_rate**behind
+            chart_width = _default_chart_width(seat)
+            continue_equity = top_range_equity(hand, chart_width * (1.0 - opener_fold)) or equity
+            jam = context.call_amount + raise_by >= context.stack_size
+            opener_left = float(game_state.get("opponent_stack_size") or context.stack_size)
+            opener_adds = min(float(raise_by), opener_left)
+            called_pot = pot + invested + opener_adds
+            if jam:
+                called_ev = continue_equity * called_pot - invested
+            else:
+                continue_realization = max(
+                    0.4,
+                    (self.realization_in_position if in_position else self.realization_out_of_position)
+                    - self.realization_slope * max(0.0, 0.5 - continue_equity),
+                )
+                flat_ev = continue_realization * continue_equity * called_pot - invested
+                stack = float(context.stack_size)
+                behind_both = min(stack, opener_left + open_to)
+                four_bet_width = chart_width * (1.0 - opener_fold) * self.four_bet_share
+                four_bet_equity = top_range_equity(hand, four_bet_width) or continue_equity
+                # Calling the 4-bet jam risks the whole stack; folding loses the re-raise.
+                versus_four_bet = max(-invested, four_bet_equity * (pot + behind_both + stack) - stack)
+                called_ev = (1.0 - self.four_bet_share) * flat_ev + self.four_bet_share * versus_four_bet
+            raise_ev = all_fold * pot + (1.0 - all_fold) * called_ev - pressure * invested
+
+        detail = {
+            "call_ev_bb": round(call_ev / big_blind, 2),
+            "raise_ev_bb": None if raise_ev is None else round(raise_ev / big_blind, 2),
+        }
+        if raise_ev is not None and raise_ev >= self.min_raise_ev_bb * big_blind and raise_ev > call_ev:
+            return "raise", raise_by, detail
+        if call_ev > 0 or (context.call_amount >= context.stack_size and equity >= call_needs):
+            return "call", 0, detail
+        return "fold", 0, detail
 
 
 
@@ -1643,6 +1751,13 @@ class FacingReraiseTool:
                 "amount": amount,
             }
         )
+
+
+@lru_cache(maxsize=16)
+def _default_chart_width(seat: int) -> float:
+    """Share of all hands in the default opening chart of ``seat``."""
+
+    return combos(expand_charts(DEFAULT_OPEN_CHARTS)[seat]) / 1326.0
 
 
 def _posted_chips(context: DecisionContext, game_state: Mapping[str, Any]) -> int:

@@ -140,3 +140,30 @@ def test_table_stats_counts_three_bet_and_postflop_aggression():
     assert stats["postflop_aggression_factor"] == 1.0
     assert opener_stats["three_bet_rate"] == 0.0
     assert threebettor_stats["three_bet_rate"] == 1.0
+
+
+def _preflop(tracker, hand_id, player, action, amount, call_amount):
+    tracker.observe_event({
+        "type": "action", "tournament_id": 1, "table_id": 1, "hand_id": hand_id,
+        "player": player, "action": action, "amount": amount,
+        "street": "preflop", "call_amount": call_amount,
+    })
+
+
+def test_fold_to_three_bet_counts_the_opener_once_per_hand():
+    tracker = TableStatsTracker()
+    for hand_id, answer in ((1, "fold"), (2, "call"), (3, "fold")):
+        tracker.observe_event({
+            "type": "hand_start", "tournament_id": 1, "table_id": 1, "hand_id": hand_id,
+            "players": [{"name": "opener"}, {"name": "threebettor"}],
+        })
+        _preflop(tracker, hand_id, "opener", "raise", 250, 100)
+        _preflop(tracker, hand_id, "threebettor", "raise", 750, 250)
+        _preflop(tracker, hand_id, "opener", answer, 500 if answer == "call" else 0, 500)
+
+    opener = tracker.player_snapshot("opener")
+    assert opener["faced_three_bet_count"] == 3
+    assert opener["fold_to_three_bet_rate"] == 2 / 3
+    # The 3-bettor never faced a 3-bet.
+    assert tracker.player_snapshot("threebettor")["faced_three_bet_count"] == 0
+    assert tracker.snapshot()["fold_to_three_bet_rate"] == 2 / 3
