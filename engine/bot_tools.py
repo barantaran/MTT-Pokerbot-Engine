@@ -1483,9 +1483,11 @@ class FacingReraiseTool:
         pressure_weight: float = 0.10,
         stats_weight: float = 1.0,
         sample_quality_min: float = 0.35,
+        value_only_three_bet_rate: float = 0.03,
     ):
         self.priority = int(priority)
         self.enabled = bool(enabled)
+        self.value_only_three_bet_rate = max(0.0, float(value_only_three_bet_rate))
         self.three_bet_width = float(three_bet_width)
         self.four_bet_width = float(four_bet_width)
         self.five_bet_width = float(five_bet_width)
@@ -1510,6 +1512,22 @@ class FacingReraiseTool:
         self.stats_weight = max(0.0, min(1.0, float(stats_weight)))
         self.sample_quality_min = max(0.0, min(1.0, float(sample_quality_min)))
 
+    def _observed_three_bet_rate(self, game_state: Mapping[str, Any]) -> tuple[float, float]:
+        """(sample weight 0..1, observed 3-bet rate) of the re-raiser; weight 0
+        without a usable sample."""
+
+        stats = game_state.get("opponent_stats")
+        if not isinstance(stats, Mapping):
+            return 0.0, 0.0
+        try:
+            quality = max(0.0, min(1.0, float(stats.get("sample_quality", 0.0) or 0.0)))
+            observed = float(stats.get("three_bet_rate", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return 0.0, 0.0
+        if quality < self.sample_quality_min:
+            return 0.0, 0.0
+        return self.stats_weight * quality, max(0.0, min(0.30, observed))
+
     def _width(self, context: DecisionContext, game_state: Mapping[str, Any], facing_all_in: bool, posted: int) -> float:
         if facing_all_in:
             jam_bb = (context.call_amount + posted) / float(max(1, context.big_blind))
@@ -1520,16 +1538,9 @@ class FacingReraiseTool:
             width = self.four_bet_width
         else:
             width = self.five_bet_width
-        stats = game_state.get("opponent_stats")
-        if isinstance(stats, Mapping) and context.spot_type == "three_bet":
-            try:
-                quality = max(0.0, min(1.0, float(stats.get("sample_quality", 0.0) or 0.0)))
-                observed = float(stats.get("three_bet_rate", 0.0) or 0.0)
-            except (TypeError, ValueError):
-                quality = 0.0
-            if quality >= self.sample_quality_min and observed > 0:
-                observed = max(0.02, min(0.30, observed))
-                width += self.stats_weight * quality * (observed - width)
+        weight, observed = self._observed_three_bet_rate(game_state)
+        if weight > 0 and context.spot_type == "three_bet" and observed > 0:
+            width += weight * (max(0.02, observed) - width)
         return max(0.02, min(0.40, width))
 
     def apply(self, context: DecisionContext, game_state: Mapping[str, Any]) -> DecisionContext:
@@ -1555,6 +1566,14 @@ class FacingReraiseTool:
             bluffs = self.three_bet_bluff_share
         else:
             bluffs = self.four_bet_bluff_share
+        weight, observed = self._observed_three_bet_rate(game_state)
+        if weight > 0 and bluffs > 0:
+            # A player who re-raises rarely re-raises for value: no bluffs at
+            # ``value_only_three_bet_rate`` or below, the full share at the
+            # default 3-bet width.
+            span = max(0.01, self.three_bet_width - self.value_only_three_bet_rate)
+            observed_share = max(0.0, min(1.0, (observed - self.value_only_three_bet_rate) / span))
+            bluffs *= 1.0 + weight * (observed_share - 1.0)
         value_width = width * (1.0 - bluffs)
         value_equity = top_range_equity(hand, value_width)
         bluff_equity = top_range_equity(hand, self.bluff_proxy_width)

@@ -89,6 +89,16 @@ class FacingReraiseTests(unittest.TestCase):
         thin = dict(CO_VS_3BET, opponent_stats={"three_bet_rate": 0.25, "sample_quality": 0.2})
         self.assertEqual(self.new.get_action(state("As5s", **thin))[0], "fold")
 
+    def test_a_rare_3bettor_is_read_as_value_only(self):
+        # A 5% 3-bettor: with 30% of that range taken as bluffs the cutoff
+        # jammed king-queen suited and called with ace-queen; read as value
+        # only, both fold and the big pairs still go in.
+        tight = dict(CO_VS_3BET, opponent_stats={"three_bet_rate": 0.05, "sample_quality": 1.0})
+        for hand in ("KsQs", "AsQd"):
+            self.assertEqual(self.new.get_action(state(hand, **tight))[0], "fold", hand)
+        for hand in ("JsJd", "QsQd"):
+            self.assertEqual(self.new.get_action(state(hand, **tight)), ("raise", 3250), hand)
+
     def test_rejam_range_widens_as_the_jam_gets_shorter(self):
         self.assertEqual(self.new.get_action(state("KsQs", **CO_VS_REJAM))[0], "call")
         self.assertEqual(self.new.get_action(state("KsJd", **CO_VS_REJAM))[0], "fold")
