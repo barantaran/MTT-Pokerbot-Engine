@@ -165,7 +165,8 @@
           ],
           "check_bonus": 0.1
         }
-      }
+      },
+      "cbet_bonus_fade": 0.3
     },
     "river_call_margin": 0.0,
     "close_spot_iterations": 600,

@@ -58,6 +58,14 @@ class BettingConfig:
     # plain one in single-raised pots; a pot type without an entry uses the
     # plain sizes. Empty: the plain sizes everywhere.
     flop_cbet: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    # The check bonus protects a balanced checking range, which only matters
+    # against players who play back like a regular. It fades linearly as an
+    # opponent's continue rate vs bets (blended with the typical player by
+    # sample, as in continue_share) moves away from typical_continue, and is
+    # gone at this distance: a station, or a player who folds too much, gets
+    # bet into instead, and past half the distance the bot also bets from the
+    # texture's sizes plus the plain ones. 0: the full bonus against everyone.
+    cbet_bonus_fade: float = 0.0
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | bool | None) -> "BettingConfig | None":
@@ -112,6 +120,23 @@ def continue_share(profile: Mapping[str, Any] | None, size: float, config: Betti
     reference_price = config.reference_size / (1.0 + config.reference_size)
     folds = (1.0 - blended) * price / reference_price
     return max(config.min_continue, min(1.0, 1.0 - folds))
+
+
+def check_bonus_scale(
+    names: Sequence[str], profiles: Mapping[str, Mapping[str, Any]], config: BettingConfig
+) -> float:
+    """Share of the texture check bonus to apply against these opponents: 1.0
+    against typical players, less the further the most atypical one's blended
+    continue rate is from typical_continue (see ``cbet_bonus_fade``)."""
+
+    if config.cbet_bonus_fade <= 0:
+        return 1.0
+    reference = continue_share(None, config.reference_size, config)
+    gap = max(
+        (abs(continue_share(profiles.get(name), config.reference_size, config) - reference) for name in names),
+        default=0.0,
+    )
+    return max(0.0, 1.0 - gap / config.cbet_bonus_fade)
 
 
 @dataclass
@@ -186,8 +211,11 @@ def choose_bet(
     check_ev = equity_now * pot * config.check_realization
     texture = config.flop_cbet.get(cbet_texture) if cbet_texture else None
     if texture:
-        sizes = texture["sizes"]
-        check_ev += texture["check_bonus"] * pot
+        scale = check_bonus_scale(names, profiles, config)
+        # Against a clearly atypical player (bonus mostly faded) the texture's
+        # narrow menu gives way to the full one: a station pays bigger bets.
+        sizes = texture["sizes"] if scale >= 0.5 else tuple(sorted(set(texture["sizes"]) | set(config.sizes)))
+        check_ev += texture["check_bonus"] * scale * pot
     best = BetChoice(0.0, 0, check_ev, check_ev, {"check": round(check_ev, 1)})
     if texture:
         best.options["texture"] = cbet_texture
