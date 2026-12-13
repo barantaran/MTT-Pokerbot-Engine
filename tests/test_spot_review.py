@@ -1,3 +1,4 @@
+from engine import spot_review
 from engine.spot_review import limps, preflop_steps
 
 
@@ -55,3 +56,40 @@ def test_preflop_finished_from_the_flop_pot():
     three_bet = _finish_preflop(line, None, "BB", "HJ", 22.5)
     assert [(s["p"], s["a"], s["to"]) for s in three_bet[-2:]] == [("BB", "raise", 11.0), ("HJ", "call", 11.0)]
     assert _finish_preflop(line, None, "BB", "HJ", 4.0) is None
+
+
+def _frame(t, cards, stack, names, bet=None, position="CO", status="active", board=()):
+    players = [{"seat_index": i, "name": n, "stack_bb": 100.0} for i, n in enumerate(names)]
+    return {"t": t, "spot_state": {"hero": {"hole_cards": list(cards), "stack_bb": stack, "current_bet_bb": bet,
+                                            "position": position, "status": status},
+                                   "players": players, "board": list(board), "pot_bb": 1.5}}
+
+
+TABLE_A = ["me_hero", "alpha_one", "bravo_two", "charlie_3"]
+TABLE_B = ["me_hero", "delta_four", "echo_five", "foxtrot_6"]
+
+
+def _decision(cards, stack, call, names, bet=None):
+    row = _frame(10.0, cards, stack, names, bet=bet)
+    row["spot_state"]["call_amount_bb"] = call
+    return {"t_start": 5.0, "t_end": 10.0, "spot_state": row["spot_state"]}
+
+
+def test_raise_read_from_the_stack_when_the_bet_chip_is_unread():
+    spot_review.HERO_KEYS.clear(); spot_review.HERO_KEYS.add("meh")
+    frames = [_frame(11.0, ["Ac", "3c"], 97.5, TABLE_A)]
+    taken = spot_review.read_taken(frames, _decision(["Ac", "3c"], 100.0, 1.0, TABLE_A))
+    assert taken == {"a": "raise", "to": 2.5}
+
+
+def test_fold_read_from_the_next_hand_and_not_from_its_fold():
+    spot_review.HERO_KEYS.clear(); spot_review.HERO_KEYS.add("meh")
+    frames = [
+        _frame(11.0, ["9s", "6h"], 112.0, TABLE_B),          # the other table
+        _frame(30.0, ["7s", "5s"], 106.0, TABLE_A, position="SB"),  # next hand, SB chip unread
+        _frame(31.0, [], 106.0, TABLE_A, status="folded"),    # its fold, not ours
+    ]
+    taken = spot_review.read_taken(frames, _decision(["9d", "6h"], 106.5, 1.5, TABLE_A, bet=1.0))
+    assert taken["a"] == "fold"
+    frames[1] = _frame(30.0, ["7s", "5s"], 108.0, TABLE_A, position="BTN")
+    assert spot_review.read_taken(frames, _decision(["Ad", "Ts"], 106.5, 1.0, TABLE_A))["a"] == "raise"

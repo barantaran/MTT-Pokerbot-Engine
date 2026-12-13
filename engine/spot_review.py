@@ -188,7 +188,7 @@ def format_row(row: Mapping[str, Any]) -> str:
         mix = "  ".join(f"{a['label']} {a['freq']:.0%} ({a['ev_bb']:+.2f})" if a["ev_bb"] is not None else f"{a['label']} {a['freq']:.0%}"
                         for a in review["actions"] if a["freq"] >= 0.01)
         taken = review.get("taken")
-        did = f"  you: {taken['a']}{'' if taken['a'] in ('check', 'call', 'fold') else ' ' + format(taken['to'], 'g')}" if taken else ""
+        did = f"  you: {taken['a']}{'' if taken['a'] in ('check', 'call', 'fold') or taken.get('to') is None else ' ' + format(taken['to'], 'g')}" if taken else ""
         if review.get("loss_bb", 0) >= 0.05:
             did += f" (-{review['loss_bb']:.2f})"
         note = f"  ~approx: {review['approx']}" if review.get("approx") else ""
@@ -495,15 +495,74 @@ def review_postflop(server: Server, hands: List[List[Dict[str, Any]]], gtopen: P
 FOLLOW_S = 40  # look this long after a decision for what the hero did
 
 
-def _fingerprint(spot: Mapping[str, Any]) -> Dict[int, float]:
-    return {p["seat_index"]: float(p["stack_bb"]) for p in spot.get("players") or []
-            if p.get("seat_index") and p.get("stack_bb") is not None}
+NEXT_HAND_S = 300  # how far ahead to look for the table's next hand
 
 
-def _same_table(a: Dict[int, float], b: Dict[int, float]) -> bool:
-    shared = [seat for seat in a if seat in b]
-    same = sum(1 for seat in shared if abs(a[seat] - b[seat]) <= 0.25)
-    return len(shared) >= 3 and same >= len(shared) - 1
+HERO_KEYS: set = set()  # the hero's own name key, found in every frame
+
+
+def _name_keys(spot: Mapping[str, Any]) -> set:
+    """Opponents' names reduced to their first letters: OCR noise mostly
+    hits the middle and the case of a name."""
+
+    keys = set()
+    for player in spot.get("players") or []:
+        name = "".join(ch for ch in (player.get("name") or "").lower() if ch.isalnum())
+        if len(name) >= 4:
+            keys.add(name[:3])
+    return keys - HERO_KEYS
+
+
+def find_hero_keys(frames: List[Dict[str, Any]]) -> None:
+    from collections import Counter
+
+    HERO_KEYS.clear()
+    counts = Counter(key for frame in frames for key in _name_keys(frame["spot_state"]))
+    if counts:
+        key, seen = counts.most_common(1)[0]
+        if seen >= 0.8 * len(frames):
+            HERO_KEYS.add(key)
+
+
+def _same_table(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    return len(_name_keys(a) & _name_keys(b)) >= 2
+
+
+def _from_next_hand(frames: List[Dict[str, Any]], row: Mapping[str, Any], cards: List[str]) -> Optional[Dict[str, Any]]:
+    """A fold read from the hero's stack in the table's next hand.
+
+    When the window switched tables and the hand was never seen again, an
+    unchanged stack at the next hand means the hero put nothing more in:
+    a fold when facing a bet. More money tells nothing certain (a raise
+    that won, or a call that won), so only the fold is read.
+    """
+
+    spot = row["spot_state"]
+    call = float(spot.get("call_amount_bb") or 0.0)
+    stack0 = spot["hero"].get("stack_bb")
+    if call <= 0 or stack0 is None:
+        return None
+    for frame in frames:
+        if frame["t"] <= row["t_end"] or frame["t"] > row["t_end"] + NEXT_HAND_S:
+            continue
+        state = frame["spot_state"]
+        mine = sorted(state["hero"].get("hole_cards") or [])
+        if len(mine) != 2 or mine == cards or not _same_table(spot, state):
+            continue
+        stack = state["hero"].get("stack_bb")
+        if stack is None:
+            continue
+        posted = state["hero"].get("current_bet_bb")
+        if posted is None:  # blind chip not read: the position tells
+            posted = {"SB": 0.5, "BB": 1.0}.get(state["hero"].get("position"), 0.0)
+        stack = float(stack) + float(posted)
+        if abs(stack - float(stack0)) <= 0.25:
+            return {"a": "fold", "to": float(spot["hero"].get("current_bet_bb") or 0.0), "from": "next hand"}
+        if stack > float(stack0) + 0.25 and not spot.get("board"):
+            # preflop money won without a flop: the hero raised and took it
+            return {"a": "raise", "to": None, "from": "next hand"}
+        return None
+    return None
 
 
 def read_taken(frames: List[Dict[str, Any]], row: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
@@ -523,7 +582,7 @@ def read_taken(frames: List[Dict[str, Any]], row: Mapping[str, Any]) -> Optional
     bet0 = float(spot["hero"].get("current_bet_bb") or 0.0)
     call = float(spot.get("call_amount_bb") or 0.0)
     pot0 = spot.get("pot_bb")
-    print_ = _fingerprint(spot)
+    stack0 = spot["hero"].get("stack_bb")
     for frame in frames:
         if frame["t"] <= row["t_end"] or frame["t"] > row["t_end"] + FOLLOW_S:
             continue
@@ -531,8 +590,10 @@ def read_taken(frames: List[Dict[str, Any]], row: Mapping[str, Any]) -> Optional
         hero = state["hero"]
         mine = sorted(hero.get("hole_cards") or [])
         if mine and mine != cards:
+            if _same_table(spot, state):
+                break  # this table's next hand: the hand ended unseen
             continue  # the other table
-        if not mine and not _same_table(print_, _fingerprint(state)):
+        if not mine and not _same_table(spot, state):
             continue
         if not mine:
             if hero.get("status") in ("folded", "empty") and not state.get("board"):
@@ -543,6 +604,9 @@ def read_taken(frames: List[Dict[str, Any]], row: Mapping[str, Any]) -> Optional
         if state.get("hero_decision") and (state.get("board") or []) == board and state.get("pot_bb") == pot0:
             continue  # still deciding
         bet = float(hero.get("current_bet_bb") or 0.0)
+        stack = hero.get("stack_bb")
+        if not hero.get("current_bet_bb") and stack is not None and stack0 is not None and float(stack) < float(stack0) - 0.25:
+            bet = bet0 + float(stack0) - float(stack)  # bet chip not read: the stack tells
         new_board = state.get("board") or []
         if len(new_board) > len(board):
             return {"a": "call" if call > 0 else "check", "to": bet0 + call}
@@ -550,7 +614,7 @@ def read_taken(frames: List[Dict[str, Any]], row: Mapping[str, Any]) -> Optional
             return {"a": "raise" if (call > 0 or not board) else "bet", "to": bet}
         if call > 0 and bet >= bet0 + call - 0.25:
             return {"a": "call", "to": bet0 + call}
-    return None
+    return _from_next_hand(frames, row, cards)
 
 
 def _tree_index(actions: List[Mapping[str, Any]], taken: Mapping[str, Any]) -> Optional[int]:
@@ -564,6 +628,8 @@ def _tree_index(actions: List[Mapping[str, Any]], taken: Mapping[str, Any]) -> O
     sized = [i for i, a in enumerate(actions) if a["kind"] in ("bet", "raise", "jam", "allin") and a.get("to") is not None]
     if not sized:
         return None
+    if taken.get("to") is None:  # size unseen: the solver's most played size
+        return max(sized, key=lambda i: actions[i].get("freq") or 0.0)
     return min(sized, key=lambda i: abs(float(actions[i]["to"]) - taken["to"]))
 
 
@@ -620,6 +686,7 @@ def main(argv: List[str] | None = None) -> None:
     if frames_path.exists() and frames_path != Path(args.decisions):
         with open(frames_path, encoding="utf-8") as handle:
             frames = [json.loads(line) for line in handle]
+        find_hero_keys(frames)
     for row in rows:
         review = row["review"]
         if review.get("status") == "ok" and not review.get("taken") and frames:
