@@ -128,9 +128,11 @@ state = {
      "amount": 150, "street": "preflop"},
     {"type": "board", "cards": ["Qh", "Jc", "2s"], "street": "flop"},
   ],
+  "game": "mtt",                     # or "cash": fixed blinds, stacks reset
+                                     # each hand, no payouts (engine/cash_session.py)
   "tournament": {
     "players_left": 40, "starting_field": 100,
-    "paid_places": 15, "payouts": {...},
+    "paid_places": 15, "payouts": {...},   # cash: paid_places 0, payouts {}
   },
   "stats": {"villainX": {"vpip": 0.31, "pfr": 0.24, ...}},
 }
@@ -296,3 +298,17 @@ in the engine as research baselines for `fixed_bot_mtt_evaluation`. "Legacy" mea
 removed from the *self-service surface* (no catalog, no `/bot`, no `/validate`
 path) — not deleted from the engine. New authored bots are functions; the classes
 remain the yardstick they race against.
+
+The legacy classes get the engine's raw state dict, not the authored `state`.
+Two fields there feed postflop range narrowing (`engine/range_narrowing.py`,
+the `postflop_narrowing` param of the tournament equity bots, off by default):
+
+- `postflop_stats`: postflop decisions only, `{name: snapshot}` for every
+  opponent still in the hand, from `TableStatsTracker.postflop_snapshot`:
+  `bet_rate` (bets when the street is unbet), `continue_vs_bet`,
+  `raise_vs_bet`, and the counts behind them (`unbet_decisions`,
+  `faced_bets`). Public actions only.
+- `_hand_events`: the engine's own event list. Narrowing reads only its
+  `hand_start` and `action` events. That list also holds the `deal` event with
+  every player's hole cards, so a legacy class could read them. That is why
+  authored bots get the allowlist projection instead.

@@ -569,6 +569,121 @@ def _range_filtered_hands(available_cards, range_pct):
     return _range_filtered_hands_cached(tuple(sorted(available_cards)), round(float(range_pct), 4))
 
 
+# Minimum strength, as a range percentile, of a hand that can still improve.
+# Ranking by the current board alone would drop every draw from a narrowed
+# range, but players bet and call with strong draws about as often as with a
+# decent made hand. A draw scores the higher of its made-hand percentile and
+# its floor. Flop and turn only.
+_FLUSH_DRAW_FLOOR = 0.80
+_OPEN_ENDED_FLOOR = 0.74
+_GUTSHOT_FLOOR = 0.50
+_COMBO_DRAW_FLOOR = 0.92  # flush draw plus any straight draw
+_MIN_NARROWED_HANDS = 6
+
+
+def _straight_outs(ranks):
+    """Rank values that would complete a straight with these ranks."""
+
+    present = set(ranks)
+    if 14 in present:
+        present.add(1)
+    outs = set()
+    for low in range(1, 11):
+        window = set(range(low, low + 5))
+        missing = window - present
+        if len(missing) == 1:
+            outs.add(next(iter(missing)))
+    return {14 if rank == 1 else rank for rank in outs}
+
+
+def _draw_floor(hand, board):
+    """Strength floor for a draw made with the hand's own cards (0 if none)."""
+
+    if len(board) >= 5:
+        return 0.0
+    suits = [card[1] for card in board]
+    flush_draw = any(
+        suits.count(suit) + sum(1 for card in hand if card[1] == suit) == 4
+        for suit in {card[1] for card in hand}
+    )
+    board_ranks = [_RANK_VALUE[card[0]] for card in board]
+    all_ranks = board_ranks + [_RANK_VALUE[card[0]] for card in hand]
+    own_outs = _straight_outs(all_ranks) - _straight_outs(board_ranks)
+    if flush_draw and own_outs:
+        return _COMBO_DRAW_FLOOR
+    if flush_draw:
+        return _FLUSH_DRAW_FLOOR
+    if len(own_outs) >= 2:
+        return _OPEN_ENDED_FLOOR
+    if own_outs:
+        return _GUTSHOT_FLOOR
+    return 0.0
+
+
+@lru_cache(maxsize=20000)
+def _narrow_on_board(range_hands, board, keep, bluff=0.0):
+    """Top ``keep`` share of ``range_hands`` by strength on ``board``.
+
+    Strength is the hand's percentile among the range on this board (made
+    hands only), raised to a floor for draws, so a flush draw ranks with a
+    decent pair. ``bluff`` > 0 on a complete board makes that share of the
+    kept hands the weakest of the range instead (a polarized river bet:
+    value plus busted draws and air).
+    """
+
+    if keep >= 0.999 or len(board) < 3:
+        return range_hands
+    board_set = _CARD_SET("".join(board))
+    values = [
+        _HOLD_EM_EVALUATOR.evaluateHand(_CARD_SET(first + second), board_set).eval()
+        for first, second in range_hands
+    ]
+    order = sorted(range(len(range_hands)), key=lambda index: values[index])
+    percentile = [0.0] * len(range_hands)
+    denominator = max(1, len(range_hands) - 1)
+    for position, index in enumerate(order):
+        percentile[index] = position / denominator
+    scored = sorted(
+        range(len(range_hands)),
+        key=lambda index: max(percentile[index], _draw_floor(range_hands[index], board)),
+        reverse=True,
+    )
+    count = max(_MIN_NARROWED_HANDS, int(round(len(range_hands) * keep)))
+    bluffs = int(round(count * bluff)) if len(board) >= 5 and bluff > 0 else 0
+    bluffs = min(bluffs, max(0, len(scored) - (count - bluffs)))
+    chosen = scored[: count - bluffs] + (scored[len(scored) - bluffs :] if bluffs else [])
+    return tuple(range_hands[index] for index in chosen)
+
+
+def _keep_entry(entry):
+    """A per-opponent board_keep entry: a share, or a (share, bluff) pair."""
+
+    if isinstance(entry, (tuple, list)):
+        return float(entry[0]), float(entry[1])
+    return float(entry), 0.0
+
+
+def _draw_hands_from_ranges(rng, ranges):
+    """One hand per opponent, each from its own range, without card clashes.
+
+    Returns (hands, used cards), or (None, used) when the ranges cannot be
+    filled; the caller then falls back to unrestricted hands."""
+
+    used_cards = set()
+    opponent_hands = []
+    for range_hands in ranges:
+        for _ in range(max(20, len(range_hands) * 2)):
+            first, second = rng.choice(range_hands)
+            if first not in used_cards and second not in used_cards:
+                opponent_hands.append((first, second))
+                used_cards.add(first)
+                used_cards.add(second)
+                break
+        else:
+            return None, used_cards
+    return opponent_hands, used_cards
+
+
 def _draw_opponent_hands(rng, range_hands, opponents):
     used_cards = set()
     opponent_hands = []
@@ -589,7 +704,7 @@ def _draw_opponent_hands(rng, range_hands, opponents):
 
 
 @lru_cache(maxsize=200000)
-def _estimate_equity_cached(hero_cards, board, active_players, iterations, range_pct):
+def _estimate_equity_cached(hero_cards, board, active_players, iterations, range_pct, board_keep=1.0):
     opponents = max(1, int(active_players) - 1)
     missing_board_cards = 5 - len(board)
 
@@ -605,19 +720,49 @@ def _estimate_equity_cached(hero_cards, board, active_players, iterations, range
     dead_cards = set(hero_cards + board)
     available_cards = [card for card in _FULL_DECK if card not in dead_cards]
     range_hands = None if range_pct >= 0.999 else _range_filtered_hands(available_cards, range_pct)
+    per_opponent = None
+    if isinstance(board_keep, tuple):
+        # One kept share per opponent: each draws from its own narrowed range.
+        if len(board) >= 3 and any(_keep_entry(entry)[0] < 0.999 for entry in board_keep):
+            base = range_hands if range_hands is not None else _range_filtered_hands(available_cards, 1.0)
+            per_opponent = [
+                _narrow_on_board(base, board, round(keep, 2), round(bluff, 2))
+                for keep, bluff in map(_keep_entry, board_keep)
+            ]
+            while len(per_opponent) < opponents:
+                per_opponent.append(base)
+            per_opponent = per_opponent[:opponents]
+    elif board_keep < 0.999 and len(board) >= 3:
+        if range_hands is None:
+            range_hands = _range_filtered_hands(available_cards, 1.0)
+        range_hands = _narrow_on_board(range_hands, board, round(float(board_keep), 2))
     hero_hand = _CARD_SET("".join(hero_cards))
 
     # Seed deterministically from the call args so the same spot yields the same
     # estimate in every worker and on every SPOT resume (README promises "same
     # seed -> identical result"). builtin hash() is salted per process, so digest
     # a stable repr instead.
-    seed_key = repr((hero_cards, board, active_players, iterations, range_pct)).encode()
+    narrowed = per_opponent is not None or (not isinstance(board_keep, tuple) and board_keep < 0.999)
+    seed_key = repr((hero_cards, board, active_players, iterations, range_pct)
+                    + ((board_keep,) if narrowed else ())).encode()
     seed = int.from_bytes(hashlib.sha256(seed_key).digest()[:8], "big")
     rng = random.Random(seed)
     hero_equity = 0.0
 
     for _ in range(iterations):
-        if range_hands is None:
+        if per_opponent is not None:
+            opponent_hands, used_cards = _draw_hands_from_ranges(rng, per_opponent)
+            if opponent_hands is None:
+                drawn = rng.sample(available_cards, missing_board_cards + (2 * opponents))
+                opponent_hands = [
+                    tuple(drawn[missing_board_cards + 2 * i : missing_board_cards + 2 * i + 2])
+                    for i in range(opponents)
+                ]
+                board_runout = board + tuple(drawn[:missing_board_cards])
+            else:
+                board_pool = [card for card in available_cards if card not in used_cards]
+                board_runout = board + tuple(rng.sample(board_pool, missing_board_cards))
+        elif range_hands is None:
             drawn = rng.sample(available_cards, missing_board_cards + (2 * opponents))
             opponent_hands = []
             for opponent_index in range(opponents):
@@ -680,10 +825,17 @@ def estimate_equity(
     range_influence=1.0,
     player_range_sampling=True,
     player_range_sample_config=None,
+    board_keep=1.0,
 ):
     """
     Estimate hero equity against opponent ranges in Texas Hold'em.
     Returns a value between 0.0 and 1.0.
+
+    ``board_keep`` < 1 narrows the opponent range, postflop only, to that top
+    share of hands by strength on the current board (see
+    ``engine.range_narrowing``). A tuple gives one share per opponent, each
+    drawing from its own narrowed range; an entry may be a (share, bluff)
+    pair, see ``_narrow_on_board``. 1.0 leaves every estimate unchanged.
     """
     if len(hole_cards) != 2:
         return 0.0
@@ -709,7 +861,17 @@ def estimate_equity(
         player_range_sampling=player_range_sampling,
         player_range_sample_config=player_range_sample_config,
     )
-    return _estimate_equity_cached(hero_cards, board, int(active_players), iterations, range_pct)
+    if isinstance(board_keep, (tuple, list)):
+        def _clean(entry):
+            keep, bluff = _keep_entry(entry)
+            keep = min(1.0, max(0.0, round(keep, 2)))
+            bluff = min(0.5, max(0.0, round(bluff, 2)))
+            return (keep, bluff) if bluff > 0 and keep < 0.999 else keep
+
+        board_keep = tuple(sorted((_clean(entry) for entry in board_keep), key=_keep_entry))
+    else:
+        board_keep = 1.0 if board_keep is None else min(1.0, max(0.0, float(board_keep)))
+    return _estimate_equity_cached(hero_cards, board, int(active_players), iterations, range_pct, board_keep)
 
 
 def equity_cache_info():

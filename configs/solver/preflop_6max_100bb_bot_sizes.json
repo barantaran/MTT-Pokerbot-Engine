@@ -1,0 +1,18 @@
+{
+  "positions": ["UTG", "HJ", "CO", "BTN", "SB", "BB"],
+  "stack": 100,
+  "posts": [0, 0, 0, 0, 0.5, 1],
+  "limp": false,
+  "open_raises": [2.5],
+  "open_raises_by_seat": [[2.5], [2.5], [2.5], [2.2], [2.7], []],
+  "raise_mults": [3.0],
+  "raise_mults_oop": [3.5],
+  "fourbet_mults": [2.3],
+  "max_raises": 4,
+  "add_allin": false,
+  "rake_pct": 0,
+  "rake_cap": 0,
+  "realization": "leafnet",
+  "leaf_net": "v4",
+  "card_removal": true
+}

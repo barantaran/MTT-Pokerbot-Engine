@@ -87,7 +87,7 @@ class NormalizeStateShape(unittest.TestCase):
         state = _normalize_state(_engine_state())
         self.assertEqual(
             sorted(state),
-            ["blinds", "board", "button_seat", "events", "hero", "live_opponents",
+            ["blinds", "board", "button_seat", "events", "game", "hero", "live_opponents",
              "pot", "stats", "table_stacks", "tournament"],
         )
         self.assertEqual(sorted(state["hero"]), ["call_amount", "hole", "min_raise", "seat"])

@@ -1,0 +1,156 @@
+{
+  "run_id": "cash002_ladder_reg_v0",
+  "subject": "cash_reg_v0",
+  "deals": 4000,
+  "workers": 16,
+  "seed_start": 920001,
+  "bot_config_dir": "bot_configs",
+  "tables": [
+    {
+      "name": "reg_table",
+      "named_lineup": [
+        {
+          "bot": "conf_cash_reg_v0",
+          "count": 2
+        },
+        {
+          "bot": "conf_mtt_eq_playerrange_samplecurve_icm_reraise_steal_scarebluff_openchart_defend_limpev_vs3bet_defendev",
+          "count": 1
+        },
+        {
+          "bot": "tight_equity",
+          "count": 1
+        },
+        {
+          "bot": "aggressive_equity",
+          "count": 1
+        },
+        {
+          "bot": "ev_reaction",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "name": "soft_table",
+      "named_lineup": [
+        {
+          "bot": "conf_cash_reg_v0",
+          "count": 2
+        },
+        {
+          "bot": "tight_equity",
+          "count": 1
+        },
+        {
+          "bot": "aggressive_equity",
+          "count": 1
+        },
+        {
+          "bot": "sticky_call_station",
+          "count": 1
+        },
+        {
+          "bot": "noisy_equity",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "name": "duel_vs_aggressive_equity",
+      "named_lineup": [
+        {
+          "bot": "conf_cash_reg_v0",
+          "count": 3
+        },
+        {
+          "bot": "aggressive_equity",
+          "count": 3
+        }
+      ]
+    },
+    {
+      "name": "duel_vs_tight_equity",
+      "named_lineup": [
+        {
+          "bot": "conf_cash_reg_v0",
+          "count": 3
+        },
+        {
+          "bot": "tight_equity",
+          "count": 3
+        }
+      ]
+    },
+    {
+      "name": "duel_vs_ev_reaction",
+      "named_lineup": [
+        {
+          "bot": "conf_cash_reg_v0",
+          "count": 3
+        },
+        {
+          "bot": "ev_reaction",
+          "count": 3
+        }
+      ]
+    },
+    {
+      "name": "duel_vs_sticky_call_station",
+      "named_lineup": [
+        {
+          "bot": "conf_cash_reg_v0",
+          "count": 3
+        },
+        {
+          "bot": "sticky_call_station",
+          "count": 3
+        }
+      ]
+    },
+    {
+      "name": "duel_vs_three_bet_maniac",
+      "named_lineup": [
+        {
+          "bot": "conf_cash_reg_v0",
+          "count": 3
+        },
+        {
+          "bot": "three_bet_maniac",
+          "count": 3
+        }
+      ]
+    },
+    {
+      "name": "duel_vs_mtt_champion",
+      "named_lineup": [
+        {
+          "bot": "conf_cash_reg_v0",
+          "count": 3
+        },
+        {
+          "bot": "conf_mtt_eq_playerrange_samplecurve_icm_reraise_steal_scarebluff_openchart_defend_limpev_vs3bet_defendev",
+          "count": 3
+        }
+      ]
+    }
+  ],
+  "cash": {
+    "seats": 6,
+    "small_blind": 50,
+    "big_blind": 100,
+    "stack_bb": 100,
+    "rake_pct": 0.0,
+    "rake_cap_bb": 0,
+    "rotate_seats": true
+  },
+  "engine": {
+    "equity_source": "pokerstove",
+    "equity_fallback_source": "constant",
+    "fixed_bots_use_preflop_spot_range": false,
+    "bot_decision_timeout_ms": 1500
+  },
+  "metadata": {
+    "purpose": "Cash evaluation ladder for the subject bot: a strong mixed table, a soft table, and 3-vs-3 duels against each opponent style. Every table plays the same deal seeds. Swap the subject's seats to evaluate a new version."
+  }
+}

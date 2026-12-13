@@ -151,6 +151,7 @@ def _normalize_state(state):
         # samples each unknown hand from the live deck every runout.
         "live_opponents": max(0, active - 1),
         "events": _events(state.get("_hand_events")),
+        "game": str(state.get("game") or "mtt"),
         "tournament": {
             "players_left": state.get("players_left"),
             "starting_field": state.get("starting_field"),

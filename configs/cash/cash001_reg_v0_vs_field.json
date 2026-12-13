@@ -1,0 +1,47 @@
+{
+  "run_id": "cash001_reg_v0_vs_field",
+  "deals": 2000,
+  "workers": 8,
+  "seed_start": 900001,
+  "bot_config_dir": "bot_configs",
+  "named_lineup": [
+    {
+      "bot": "conf_cash_reg_v0",
+      "count": 2
+    },
+    {
+      "bot": "tight_equity",
+      "count": 1
+    },
+    {
+      "bot": "aggressive_equity",
+      "count": 1
+    },
+    {
+      "bot": "sticky_call_station",
+      "count": 1
+    },
+    {
+      "bot": "three_bet_maniac",
+      "count": 1
+    }
+  ],
+  "cash": {
+    "seats": 6,
+    "small_blind": 50,
+    "big_blind": 100,
+    "stack_bb": 100,
+    "rake_pct": 0.0,
+    "rake_cap_bb": 0,
+    "rotate_seats": true
+  },
+  "engine": {
+    "equity_source": "pokerstove",
+    "equity_fallback_source": "constant",
+    "fixed_bots_use_preflop_spot_range": false,
+    "bot_decision_timeout_ms": 1500
+  },
+  "metadata": {
+    "purpose": "First cash baseline: champion minus ICM against four opponent styles, 6-max 100bb, no rake."
+  }
+}

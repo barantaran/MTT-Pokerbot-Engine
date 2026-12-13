@@ -7,24 +7,55 @@ HandKey = Tuple[int, int, int]
 PlayerHandKey = Tuple[int, int, int, str]
 
 
+class _PlayerKeyedSet:
+    """A set of (tournament, table, hand, player) keys that also counts keys
+    per player, so one player's rate is O(1) instead of a scan of every hand
+    the table has seen (the scan ran on every decision facing a raise)."""
+
+    def __init__(self) -> None:
+        self._keys: Set[PlayerHandKey] = set()
+        self._per_player: Dict[str, int] = {}
+
+    def add(self, key: PlayerHandKey) -> None:
+        if key not in self._keys:
+            self._keys.add(key)
+            self._per_player[key[3]] = self._per_player.get(key[3], 0) + 1
+
+    def count(self, player: str) -> int:
+        return self._per_player.get(player, 0)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._keys
+
+    def __len__(self) -> int:
+        return len(self._keys)
+
+    def __iter__(self):
+        return iter(self._keys)
+
+
 class TableStatsTracker:
     """Tracks public aggregate behavior for one table."""
 
     def __init__(self) -> None:
-        self._player_hands: Set[PlayerHandKey] = set()
-        self._vpip_hands: Set[PlayerHandKey] = set()
-        self._pfr_hands: Set[PlayerHandKey] = set()
-        self._preflop_call_hands: Set[PlayerHandKey] = set()
-        self._three_bet_opportunity_hands: Set[PlayerHandKey] = set()
-        self._three_bet_hands: Set[PlayerHandKey] = set()
+        self._player_hands = _PlayerKeyedSet()
+        self._vpip_hands = _PlayerKeyedSet()
+        self._pfr_hands = _PlayerKeyedSet()
+        self._preflop_call_hands = _PlayerKeyedSet()
+        self._three_bet_opportunity_hands = _PlayerKeyedSet()
+        self._three_bet_hands = _PlayerKeyedSet()
         # Openers who faced a 3-bet, and those of them who folded to it.
-        self._faced_three_bet_hands: Set[PlayerHandKey] = set()
-        self._folded_to_three_bet_hands: Set[PlayerHandKey] = set()
+        self._faced_three_bet_hands = _PlayerKeyedSet()
+        self._folded_to_three_bet_hands = _PlayerKeyedSet()
+        self._hands: Set[HandKey] = set()
         self._preflop_raise_count_by_hand: Dict[HandKey, int] = {}
         self._preflop_opener_by_hand: Dict[HandKey, str] = {}
         self._postflop_raise_count = 0
         self._postflop_call_count = 0
         self._action_total = 0
+        # Per player, postflop decisions: unbet pots (check or bet) and pots
+        # facing a bet (fold, call or raise). Counted per action, not per hand.
+        self._postflop: Dict[str, Dict[str, int]] = {}
 
     def observe_event(self, event: Dict[str, Any]) -> None:
         event_type = str(event.get("type", "") or "")
@@ -35,6 +66,7 @@ class TableStatsTracker:
 
     def observe_hand_start(self, event: Dict[str, Any]) -> None:
         hand_key = self._hand_key(event)
+        self._hands.add(hand_key)
         for player in self._players_from_event(event):
             self._player_hands.add((*hand_key, player))
 
@@ -59,6 +91,24 @@ class TableStatsTracker:
                 self._postflop_raise_count += 1
             elif action == "call" and amount > 0:
                 self._postflop_call_count += 1
+            self._observe_postflop_action(player, action, int(event.get("call_amount", 0) or 0))
+
+    def _observe_postflop_action(self, player: str, action: str, call_amount: int) -> None:
+        row = self._postflop.setdefault(
+            player, {"unbet": 0, "bets": 0, "faced": 0, "folds": 0, "calls": 0, "raises": 0}
+        )
+        if call_amount <= 0:
+            row["unbet"] += 1
+            if action == "raise":
+                row["bets"] += 1
+            return
+        row["faced"] += 1
+        if action == "fold":
+            row["folds"] += 1
+        elif action == "call":
+            row["calls"] += 1
+        elif action == "raise":
+            row["raises"] += 1
 
     def snapshot(self) -> Dict[str, float]:
         player_hands = len(self._player_hands)
@@ -66,7 +116,7 @@ class TableStatsTracker:
         postflop_calls = self._postflop_call_count
 
         return {
-            "hands_observed": len({key[:3] for key in self._player_hands}),
+            "hands_observed": len(self._hands),
             "player_hands_observed": player_hands,
             "action_total": self._action_total,
             "vpip": self._rate(len(self._vpip_hands), player_hands),
@@ -88,29 +138,41 @@ class TableStatsTracker:
     def player_snapshot(self, player: str) -> Dict[str, float]:
         """Return public behavior rates for one observed player."""
         player = str(player or "")
-        player_hands = {key for key in self._player_hands if key[3] == player}
-        three_bet_opportunities = {key for key in self._three_bet_opportunity_hands if key[3] == player}
-        faced = {key for key in self._faced_three_bet_hands if key[3] == player}
+        player_hands = self._player_hands.count(player)
+        faced = self._faced_three_bet_hands.count(player)
 
         return {
-            "hands_observed": len(player_hands),
-            "player_hands_observed": len(player_hands),
+            "hands_observed": player_hands,
+            "player_hands_observed": player_hands,
             "action_total": self._action_total,
-            "vpip": self._rate(len({key for key in self._vpip_hands if key[3] == player}), len(player_hands)),
-            "pfr": self._rate(len({key for key in self._pfr_hands if key[3] == player}), len(player_hands)),
-            "preflop_call_rate": self._rate(
-                len({key for key in self._preflop_call_hands if key[3] == player}),
-                len(player_hands),
-            ),
+            "vpip": self._rate(self._vpip_hands.count(player), player_hands),
+            "pfr": self._rate(self._pfr_hands.count(player), player_hands),
+            "preflop_call_rate": self._rate(self._preflop_call_hands.count(player), player_hands),
             "three_bet_rate": self._rate(
-                len({key for key in self._three_bet_hands if key[3] == player}),
-                len(three_bet_opportunities),
+                self._three_bet_hands.count(player),
+                self._three_bet_opportunity_hands.count(player),
             ),
-            "faced_three_bet_count": len(faced),
-            "fold_to_three_bet_rate": self._rate(
-                len({key for key in self._folded_to_three_bet_hands if key[3] == player}), len(faced)
-            ),
-            "sample_quality": min(1.0, len(player_hands) / 15.0),
+            "faced_three_bet_count": faced,
+            "fold_to_three_bet_rate": self._rate(self._folded_to_three_bet_hands.count(player), faced),
+            "sample_quality": min(1.0, player_hands / 15.0),
+        }
+
+    def postflop_snapshot(self, player: str) -> Dict[str, float]:
+        """One player's postflop tendencies, with the counts behind each rate.
+
+        bet_rate: bets when no one has bet yet on the street. continue_vs_bet:
+        calls and raises when facing a bet; raise_vs_bet: raises alone.
+        """
+
+        row = self._postflop.get(str(player or ""), {})
+        unbet = int(row.get("unbet", 0))
+        faced = int(row.get("faced", 0))
+        return {
+            "unbet_decisions": unbet,
+            "faced_bets": faced,
+            "bet_rate": self._rate(int(row.get("bets", 0)), unbet),
+            "continue_vs_bet": self._rate(int(row.get("calls", 0)) + int(row.get("raises", 0)), faced),
+            "raise_vs_bet": self._rate(int(row.get("raises", 0)), faced),
         }
 
     def _observe_preflop_action(

@@ -1,0 +1,244 @@
+"""How much of an opponent's range survives their postflop actions.
+
+The equity estimate draws opponent hands from a preflop range (the top X% of
+starting hands). Without this module that range never changes after the
+flop: a player who bets flop, turn and river is still treated as holding any
+of their preflop hands, so a middle pair keeps showing ~50% equity and calls
+down. Real players read the betting: every bet, raise and call of a bet is
+made more often with hands that connected with the board.
+
+``keep_fraction`` turns the table-visible action history of this hand into
+the fraction of each opponent's range that is still plausible. The equity
+estimator (``engine.pokerstove_equity``) then keeps that top fraction of the
+range ranked by strength on the current board, draws included.
+
+Only table-visible events are read: actions and their amounts, never hole
+cards.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Dict, Iterable, Mapping
+
+POSTFLOP_STREETS = ("flop", "turn", "river")
+
+
+@dataclass(frozen=True)
+class NarrowingConfig:
+    """Share of a range kept after one postflop action.
+
+    Bet sizes are fractions of the pot the bettor faced. Defaults are a
+    first estimate of how a competent player's betting range shrinks; they
+    are parameters to measure, not tuned constants.
+    """
+
+    call_bet: float = 0.70
+    small_bet: float = 0.70  # up to small_bet_max of pot
+    medium_bet: float = 0.55  # up to medium_bet_max of pot
+    large_bet: float = 0.45
+    raise_bet: float = 0.35  # a raise over someone else's bet
+    small_bet_max: float = 0.40
+    medium_bet_max: float = 0.80
+    floor: float = 0.08
+    # How opponents' shares are used: "each" gives every opponent its own
+    # range; "min"/"mean" collapse them into one shared range.
+    multiway: str = "each"
+    # When to narrow: "facing_bet" (only call/fold/raise decisions against a
+    # bet) or "always". The bot's betting thresholds were set against the
+    # unnarrowed range: narrowing its own bets too made it stop value betting
+    # against callers and lost to "facing_bet" on every table of the cash
+    # ladder (runs/cash_ladder_v1each_vs_v0). Betting against the range that
+    # will call is a separate change.
+    apply_when: str = "facing_bet"
+    # Read each opponent's own postflop tendencies (``postflop_stats`` in the
+    # game state). A player who continues against 90% of bets keeps 90% of
+    # their range when they call; one who bets twice as often as a typical
+    # player keeps twice the share. Observed rates are blended with the
+    # typical player below, weighted by sample size, so a few hands move
+    # little: prior_decisions is the sample worth as much as the prior.
+    adaptive: bool = True
+    prior_decisions: float = 40.0
+    typical_bet_rate: float = 0.40
+    typical_raise_vs_bet: float = 0.10
+    # River bets are polarized: an opponent whose last river action was a bet
+    # or raise of size f (pot fraction) gets river_bluff_scale * f / (1 + 2f)
+    # of their kept range from the weakest hands (the share that makes a
+    # bluff-catcher indifferent against a balanced player). 0 = value only.
+    river_bluff_scale: float = 0.0
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any] | bool | None) -> "NarrowingConfig | None":
+        if raw is None or raw is False:
+            return None
+        if raw is True:
+            return cls()
+        values = dict(raw)
+        if not values.pop("enabled", True):
+            return None
+        unknown = set(values) - set(cls.__dataclass_fields__)
+        if unknown:
+            raise ValueError(f"unknown postflop_narrowing keys: {sorted(unknown)}")
+        config = cls(**values)
+        if config.apply_when not in ("always", "facing_bet"):
+            raise ValueError("postflop_narrowing.apply_when must be 'always' or 'facing_bet'")
+        if config.multiway not in ("each", "min", "mean"):
+            raise ValueError("postflop_narrowing.multiway must be 'each', 'min' or 'mean'")
+        return config
+
+
+def _blend(observed: float, samples: float, prior: float, prior_samples: float) -> float:
+    samples = max(0.0, float(samples))
+    return (observed * samples + prior * prior_samples) / (samples + prior_samples)
+
+
+def action_keep(
+    event: Mapping[str, Any],
+    config: NarrowingConfig,
+    profile: Mapping[str, Any] | None = None,
+) -> float:
+    """Range share kept after one postflop action event.
+
+    ``profile`` is the actor's ``postflop_snapshot``; without one (or with
+    ``adaptive`` off) the typical-player shares apply.
+    """
+
+    action = str(event.get("action") or "")
+    call_amount = int(event.get("call_amount", 0) or 0)
+    adaptive = config.adaptive and isinstance(profile, Mapping)
+    prior_n = config.prior_decisions
+    if action == "call" and call_amount > 0:
+        if not adaptive:
+            return config.call_bet
+        continues = _blend(
+            float(profile.get("continue_vs_bet", 0.0) or 0.0),
+            profile.get("faced_bets", 0) or 0,
+            config.call_bet,
+            prior_n,
+        )
+        return max(config.floor, min(1.0, continues))
+    if action != "raise":
+        return 1.0  # check, or a fold (the player leaves the hand)
+    if call_amount > 0:
+        base, observed_key, samples_key, typical = (
+            config.raise_bet, "raise_vs_bet", "faced_bets", config.typical_raise_vs_bet
+        )
+    else:
+        pot = float(event.get("pot_size", 0) or 0)
+        bet = float(event.get("amount", 0) or 0)
+        fraction = bet / pot if pot > 0 else 1.0
+        if fraction <= config.small_bet_max:
+            base = config.small_bet
+        elif fraction <= config.medium_bet_max:
+            base = config.medium_bet
+        else:
+            base = config.large_bet
+        observed_key, samples_key, typical = "bet_rate", "unbet_decisions", config.typical_bet_rate
+    if not adaptive:
+        return base
+    rate = _blend(
+        float(profile.get(observed_key, 0.0) or 0.0),
+        profile.get(samples_key, 0) or 0,
+        typical,
+        prior_n,
+    )
+    return max(config.floor, min(1.0, base * rate / typical))
+
+
+def opponent_keeps(
+    events: Iterable[Mapping[str, Any]],
+    hero: str,
+    config: NarrowingConfig,
+    profiles: Mapping[str, Mapping[str, Any]] | None = None,
+) -> Dict[str, float]:
+    """Each opponent still in the hand -> product of their postflop keeps."""
+
+    profiles = profiles or {}
+
+    keeps: Dict[str, float] = {}
+    folded = set()
+    for event in events:
+        kind = event.get("type")
+        if kind == "hand_start":
+            # The table passes this hand's events only, but be safe if a
+            # longer log is passed: start over at each hand.
+            keeps, folded = {}, set()
+            for row in event.get("players", []) or []:
+                name = str(row.get("name") or "")
+                if name and name != hero:
+                    keeps[name] = 1.0
+            continue
+        if kind != "action":
+            continue
+        player = str(event.get("player") or "")
+        if not player or player == hero:
+            continue
+        if event.get("action") == "fold":
+            folded.add(player)
+            continue
+        if str(event.get("street") or "") not in POSTFLOP_STREETS:
+            keeps.setdefault(player, 1.0)
+            continue
+        keeps[player] = keeps.get(player, 1.0) * action_keep(event, config, profiles.get(player))
+    return {name: value for name, value in keeps.items() if name not in folded}
+
+
+def opponent_river_bluffs(
+    events: Iterable[Mapping[str, Any]],
+    hero: str,
+    config: NarrowingConfig,
+) -> Dict[str, float]:
+    """Opponent -> bluff share of their river range, for those whose last
+    river action was a bet or raise (see ``river_bluff_scale``)."""
+
+    last: Dict[str, Mapping[str, Any]] = {}
+    for event in events:
+        if event.get("type") == "hand_start":
+            last = {}
+            continue
+        if event.get("type") != "action" or str(event.get("street") or "") != "river":
+            continue
+        player = str(event.get("player") or "")
+        if player and player != hero:
+            last[player] = event
+    shares = {}
+    for name, event in last.items():
+        if event.get("action") != "raise":
+            continue
+        call = float(event.get("call_amount", 0) or 0)
+        pot = float(event.get("pot_size", 0) or 0) + call  # the pot after calling
+        bet = float(event.get("amount", 0) or 0) - call  # amount is the total put in
+        size = min(2.0, bet / pot) if pot > 0 and bet > 0 else 1.0
+        shares[name] = config.river_bluff_scale * size / (1.0 + 2.0 * size)
+    return shares
+
+
+def keep_fraction(
+    events: Iterable[Mapping[str, Any]] | None,
+    hero: str,
+    config: NarrowingConfig | None,
+    profiles: Mapping[str, Mapping[str, Any]] | None = None,
+) -> float:
+    """Range share(s) for the equity estimate, rounded to 0.05 so equal spots
+    share a cache entry: a sorted tuple, one per opponent, for multiway
+    "each"; one float otherwise."""
+
+    if config is None or not events:
+        return 1.0
+    keeps = list(opponent_keeps(events, hero, config, profiles).values())
+    if not keeps:
+        return 1.0
+
+    def rounded(value: float) -> float:
+        return max(config.floor, round(round(min(1.0, value) / 0.05) * 0.05, 2))
+
+    if config.multiway == "each":
+        bluffs = opponent_river_bluffs(events, hero, config) if config.river_bluff_scale > 0 else {}
+        shares = opponent_keeps(events, hero, config, profiles)
+        entries = []
+        for name, value in shares.items():
+            bluff = round(bluffs.get(name, 0.0), 2)
+            entries.append((rounded(value), bluff) if bluff > 0 and value < 0.999 else rounded(value))
+        return tuple(sorted(entries, key=lambda entry: entry if isinstance(entry, tuple) else (entry, 0.0)))
+    value = min(keeps) if config.multiway == "min" else sum(keeps) / len(keeps)
+    return rounded(value)

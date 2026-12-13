@@ -21,6 +21,10 @@ ALLOWED_MODULES = {
     'engine.pokerstove_equity',
     'engine.icm',
     'engine.bot_tools',
+    # Pure helper over the table-visible action events a bot already gets
+    # (game_state["_hand_events"]); no engine state.
+    'engine.range_narrowing',
+    'engine.postflop_ev',  # pure bet/check EV model over the same inputs
 }
 
 def load_bots(players_dir="players"):

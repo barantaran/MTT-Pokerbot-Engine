@@ -35,6 +35,14 @@ class Table:
         self.payouts: Dict[int, float] = {}
         self.current_preflop_spot_type = PREFLOP_SPOT_UNKNOWN
         self.stats_tracker = TableStatsTracker()
+        # "mtt" or "cash": shown to bots as game_state["game"].
+        self.game_type = "mtt"
+        # Seed for the next hand's deck. None keeps the old unseeded shuffle; a
+        # cash session sets it so one deal can be replayed with seats rotated.
+        self.deck_seed = None
+        # Rake taken from pots that saw a flop ("no flop, no drop"). 0 = none.
+        self.rake_pct = 0.0
+        self.rake_cap = 0
 
     def add_player(self, player: PlayerState):
         self.players.append(player)
@@ -132,8 +140,16 @@ class Table:
         num_players = len(self.players)
         # Move button
         self.button_idx = (self.button_idx + 1) % num_players
-        sb_idx = (self.button_idx + 1) % num_players
-        bb_idx = (self.button_idx + 2) % num_players if num_players > 2 else self.button_idx
+        if num_players == 2:
+            # Heads-up: the button posts the small blind and acts first preflop,
+            # last after the flop.
+            sb_idx = self.button_idx
+            bb_idx = (self.button_idx + 1) % num_players
+        else:
+            sb_idx = (self.button_idx + 1) % num_players
+            bb_idx = (self.button_idx + 2) % num_players
+        # First to act after the flop: the first seat left of the button.
+        postflop_start_idx = (self.button_idx + 1) % num_players
 
         hand_start_event = {
             "type": "hand_start",
@@ -158,7 +174,10 @@ class Table:
         events.append(hand_start_event)
         self.stats_tracker.observe_event(hand_start_event)
 
-        deck = Deck()
+        # treys seeds an unseeded Deck from the OS, which made runs unrepeatable
+        # under a run seed; draw the seed from `random` so the run seed holds.
+        deck_seed = self.deck_seed if self.deck_seed is not None else random.getrandbits(64)
+        deck = Deck(deck_seed)
         board = []
         pot_manager = PotManager()
 
@@ -194,21 +213,21 @@ class Table:
             drawn = deck.draw(3)
             board.extend(drawn)
             events.append(self._board_event([Card.int_to_str(c) for c in drawn], "flop"))
-            self._betting_round(blinds, board, pot_manager, sb_idx, 0, events)
+            self._betting_round(blinds, board, pot_manager, postflop_start_idx, 0, events)
             
         # 4. Turn
         if self._active_players_count() > 1:
             drawn = self._draw_one(deck)
             board.append(drawn)
             events.append(self._board_event([Card.int_to_str(drawn)], "turn"))
-            self._betting_round(blinds, board, pot_manager, sb_idx, 0, events)
+            self._betting_round(blinds, board, pot_manager, postflop_start_idx, 0, events)
 
         # 5. River
         if self._active_players_count() > 1:
             drawn = self._draw_one(deck)
             board.append(drawn)
             events.append(self._board_event([Card.int_to_str(drawn)], "river"))
-            self._betting_round(blinds, board, pot_manager, sb_idx, 0, events)
+            self._betting_round(blinds, board, pot_manager, postflop_start_idx, 0, events)
 
         # 6. Showdown and Pot Distribution
         self._showdown(board, pot_manager, deck, events)
@@ -346,6 +365,7 @@ class Table:
                         "starting_field": self.starting_field or len(self.players),
                         "paid_places": self.paid_places,
                         "payouts": dict(self.payouts),
+                        "game": self.game_type,
                         "player_id": player.name,
                         "table_id": self.table_id,
                         "hand_id": self.hand_id,
@@ -365,6 +385,17 @@ class Table:
                             self.stats_tracker.player_snapshot(current_preflop_aggressor_name)
                             if call_amount > 0 and current_preflop_aggressor_name
                             else None
+                        ),
+                        # Postflop tendencies of every opponent still in the hand,
+                        # from public actions only. Postflop decisions only.
+                        "postflop_stats": (
+                            {
+                                p.name: self.stats_tracker.postflop_snapshot(p.name)
+                                for p in self.players
+                                if p is not player and p.is_active
+                            }
+                            if board
+                            else {}
                         ),
                     }
                     
@@ -524,15 +555,46 @@ class Table:
     def _position_label(self, idx: int, num_players: int) -> str:
         if idx == self.button_idx:
             return "BTN"
+        if num_players == 2:
+            return "BB"
         if idx == (self.button_idx + 1) % num_players:
             return "SB"
-        if idx == ((self.button_idx + 2) % num_players if num_players > 2 else self.button_idx):
+        if idx == (self.button_idx + 2) % num_players:
             return "BB"
         labels = ["UTG", "UTG_1", "UTG_2", "LJ", "HJ", "CO"]
         return labels[(idx - self.button_idx - 3) % len(labels)]
 
+    def _take_rake(self, pot_manager: PotManager, flop_seen: bool, events: List[Dict]) -> None:
+        if self.rake_pct <= 0 or not flop_seen:
+            return
+        # Rake only what was called: the biggest bet's excess over the next one
+        # goes back to its owner uncontested.
+        bets = sorted((p.total_bet for p in self.players), reverse=True)
+        uncalled = bets[0] - bets[1] if len(bets) > 1 else 0
+        total = pot_manager.get_total_amount() - uncalled
+        rake = int(total * self.rake_pct)
+        if self.rake_cap > 0:
+            rake = min(rake, int(self.rake_cap))
+        if rake <= 0:
+            return
+        remaining = rake
+        for pot in pot_manager.pots:  # main pot first
+            taken = min(pot.amount, remaining)
+            pot.amount -= taken
+            remaining -= taken
+            if remaining <= 0:
+                break
+        events.append({
+            "type": "rake",
+            "table_id": self.table_id,
+            "hand_id": self.hand_id,
+            "tournament_id": self.tournament_id,
+            "amount": rake - remaining,
+        })
+
     def _showdown(self, board: List[int], pot_manager: PotManager, deck: Deck, events: List[Dict]):
         pot_manager.collect_bets(self.players)
+        self._take_rake(pot_manager, len(board) >= 3, events)
         
         active_players = [p for p in self.players if p.is_active]
         if len(active_players) == 1:
@@ -588,16 +650,20 @@ class Table:
             best_rank = min(player_ranks[p] for p in eligible)
             winners = [p for p in eligible if player_ranks[p] == best_rank]
             
-            # Split pot if necessary
-            split_amount = pot.amount // len(winners)
-            for w in winners:
-                w.win(split_amount)
+            # Split pot if necessary; odd chips go to the winners first left
+            # of the button, so no chip is lost.
+            num_players = len(self.players)
+            winners.sort(key=lambda w: (self.players.index(w) - self.button_idx - 1) % num_players)
+            split_amount, odd_chips = divmod(pot.amount, len(winners))
+            for winner_index, w in enumerate(winners):
+                amount = split_amount + (1 if winner_index < odd_chips else 0)
+                w.win(amount)
                 events.append({
                     "type": "award_pot",
                     "table_id": self.table_id,
                     "hand_id": self.hand_id,
                     "tournament_id": self.tournament_id,
                     "player": w.name,
-                    "amount": split_amount,
+                    "amount": amount,
                     "showdown": True,
                 })

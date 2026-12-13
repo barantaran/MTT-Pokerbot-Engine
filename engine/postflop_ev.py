@@ -1,0 +1,203 @@
+"""Bet or check by expected value, in a postflop pot no one has bet yet.
+
+For each bet size the model asks how much of each opponent's range would
+continue (from that opponent's observed continue rate against bets, adjusted
+for size), and what hero's equity is against those continuing ranges:
+
+    EV(bet s)  = P(all fold) * pot
+               + P(someone continues) * (equity_vs_continuing * (pot + s + callers * s) - s)
+    EV(check)  = equity_vs_current_ranges * pot * check_realization
+
+A thin value bet then pays when worse hands call, and a bluff when enough of
+the range folds; against a player who never folds the bluffs disappear on
+their own. The model is one street deep: it ignores raises over the bet and
+later streets, so ``min_edge_pot`` asks a bet to beat checking by a margin.
+
+Only table-visible inputs: the action history, opponents' public postflop
+stats, hero's own cards.
+"""
+
+from __future__ import annotations
+
+import random
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Sequence, Tuple
+
+POSTFLOP_STREETS = ("flop", "turn", "river")
+
+
+@dataclass(frozen=True)
+class BettingConfig:
+    sizes: Tuple[float, ...] = (0.33, 0.66, 1.0)  # fractions of the pot
+    typical_continue: float = 0.58  # share of a range that continues vs a ~2/3-pot bet
+    reference_size: float = 0.66  # the size typical_continue and observed rates refer to
+    prior_decisions: float = 40.0  # sample worth as much as the typical player
+    check_realization: float = 0.95  # share of equity a check realizes
+    min_edge_pot: float = 0.03  # a bet must beat checking by this share of the pot
+    min_continue: float = 0.05
+    # Leading into the last street's aggressor, who is still to act behind:
+    # solvers check nearly every hand there (the aggressor bets for them), so
+    # only a near-nut hand may lead. 1.0 never leads.
+    lead_min_equity: float = 0.85
+    # Pot-sized bets (this pot fraction and up) are kept for value: a hand
+    # with less equity than big_size_min_equity against the current ranges
+    # does not consider them, unless every opponent is a known station who
+    # continues against that size at least big_size_station_continue.
+    big_size: float = 0.9
+    big_size_min_equity: float = 0.70
+    big_size_station_continue: float = 0.85
+    # Mixed strategies: every option (check included) whose EV is within this
+    # share of the pot of the best one may be played, weighted by closeness.
+    # 0 always plays the best option.
+    mix_band_pot: float = 0.0
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any] | bool | None) -> "BettingConfig | None":
+        if raw is None or raw is False:
+            return None
+        if raw is True:
+            return cls()
+        values = dict(raw)
+        if not values.pop("enabled", True):
+            return None
+        unknown = set(values) - set(cls.__dataclass_fields__)
+        if unknown:
+            raise ValueError(f"unknown postflop_betting keys: {sorted(unknown)}")
+        if "sizes" in values:
+            values["sizes"] = tuple(float(size) for size in values["sizes"])
+            if not values["sizes"] or min(values["sizes"]) <= 0:
+                raise ValueError("postflop_betting.sizes must be positive pot fractions")
+        return cls(**values)
+
+
+def continue_share(profile: Mapping[str, Any] | None, size: float, config: BettingConfig) -> float:
+    """Share of an opponent's current range that continues against a bet of
+    ``size`` (pot fraction): their observed continue rate, blended with the
+    typical player by sample size. The fold share scales with the price the
+    bet offers (size / (1 + size)) relative to the reference size, so bigger
+    bets get more folds and a player who never folds still never folds."""
+
+    observed = config.typical_continue
+    samples = 0.0
+    if isinstance(profile, Mapping):
+        observed = float(profile.get("continue_vs_bet", config.typical_continue) or 0.0)
+        samples = max(0.0, float(profile.get("faced_bets", 0) or 0))
+    prior = config.prior_decisions
+    blended = (observed * samples + config.typical_continue * prior) / (samples + prior)
+    price = size / (1.0 + size)
+    reference_price = config.reference_size / (1.0 + config.reference_size)
+    folds = (1.0 - blended) * price / reference_price
+    return max(config.min_continue, min(1.0, 1.0 - folds))
+
+
+@dataclass
+class BetChoice:
+    size: float  # pot fraction; 0.0 is a check
+    amount: int
+    ev: float
+    check_ev: float
+    options: Dict[str, float] = field(default_factory=dict)
+
+
+def aggressor_behind(events: Iterable[Mapping[str, Any]], hero: str, street: str) -> bool:
+    """Is the last aggressor of the previous betting round still in the hand
+    and yet to act on ``street``? Betting now is then a lead (a donk bet)."""
+
+    order = ("preflop",) + POSTFLOP_STREETS
+    if street not in POSTFLOP_STREETS:
+        return False
+    previous = order[order.index(street) - 1]
+    aggressor = None
+    folded = set()
+    acted_now = set()
+    for event in events:
+        kind = event.get("type")
+        if kind == "hand_start":
+            aggressor, folded, acted_now = None, set(), set()
+            continue
+        if kind != "action":
+            continue
+        player = str(event.get("player") or "")
+        action = event.get("action")
+        if action == "fold":
+            folded.add(player)
+        event_street = str(event.get("street") or "")
+        if event_street == previous and action == "raise":
+            aggressor = player
+        if event_street == street:
+            acted_now.add(player)
+    return bool(aggressor) and aggressor != hero and aggressor not in folded and aggressor not in acted_now
+
+
+def choose_bet(
+    *,
+    pot: int,
+    max_bet: int,
+    min_bet: int,
+    current_keeps: Mapping[str, float],
+    profiles: Mapping[str, Mapping[str, Any]],
+    equity: Callable[[Tuple[float, ...]], float],
+    config: BettingConfig,
+    leading: bool = False,
+    rng: Optional[random.Random] = None,
+) -> BetChoice:
+    """Best of checking and each bet size.
+
+    ``current_keeps``: each live opponent's current range share (1.0 = their
+    preflop range). ``equity(keeps)`` estimates hero's equity with one range
+    share per opponent. ``leading``: the last street's aggressor is still to
+    act behind (see ``aggressor_behind``). ``rng`` draws among near-best
+    options when ``config.mix_band_pot`` > 0.
+    """
+
+    names = sorted(current_keeps)
+    if pot <= 0 or not names:
+        return BetChoice(0.0, 0, 0.0, 0.0)
+    now = tuple(current_keeps[name] for name in names)
+    equity_now = equity(now)
+    check_ev = equity_now * pot * config.check_realization
+    best = BetChoice(0.0, 0, check_ev, check_ev, {"check": round(check_ev, 1)})
+    if leading and equity_now < config.lead_min_equity:
+        best.options["lead"] = "checks to the aggressor"
+        return best
+    seen_amounts = set()
+    candidates = [(0.0, 0, check_ev)]
+    for size in config.sizes:
+        amount = int(round(pot * size))
+        amount = max(min_bet, min(max_bet, amount))
+        if amount <= 0 or amount in seen_amounts:
+            continue
+        actual_size = amount / float(pot)
+        continues = [continue_share(profiles.get(name), actual_size, config) for name in names]
+        if (
+            size >= config.big_size
+            and equity_now < config.big_size_min_equity
+            and min(continues) < config.big_size_station_continue
+        ):
+            continue
+        seen_amounts.add(amount)
+        all_fold = 1.0
+        for share in continues:
+            all_fold *= 1.0 - share
+        someone = 1.0 - all_fold
+        callers = sum(continues) / someone if someone > 0 else 0.0
+        keeps = tuple(keep * share for keep, share in zip(now, continues))
+        eq_called = equity(keeps)
+        ev = all_fold * pot + someone * (eq_called * (pot + amount + callers * amount) - amount)
+        best.options[f"{actual_size:.2f}"] = round(ev, 1)
+        candidates.append((actual_size, amount, ev))
+        if ev > best.ev and ev >= check_ev + config.min_edge_pot * pot:
+            best.size, best.amount, best.ev = actual_size, amount, ev
+    band = config.mix_band_pot * pot
+    if band > 0 and rng is not None:
+        weights = [(size, amount, ev, 1.0 - (best.ev - ev) / band) for size, amount, ev in candidates]
+        weights = [item for item in weights if item[3] > 0]
+        total = sum(item[3] for item in weights)
+        roll = rng.random() * total
+        for size, amount, ev, weight in weights:
+            roll -= weight
+            if roll <= 0:
+                best.options["mixed"] = round(size, 2)
+                best.size, best.amount, best.ev = size, amount, ev
+                break
+    return best

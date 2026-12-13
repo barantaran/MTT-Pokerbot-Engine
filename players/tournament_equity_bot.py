@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import random
+
 from engine.bot_tools import (
     DecisionContext,
     build_bot_tools,
@@ -9,6 +11,8 @@ from engine.bot_tools import (
 from engine.icm import calculate_exact_icm
 from engine.player_interface import Bot
 from engine.pokerstove_equity import estimate_equity, pot_odds
+from engine.postflop_ev import BettingConfig, aggressor_behind, choose_bet
+from engine.range_narrowing import NarrowingConfig, keep_fraction, opponent_keeps
 
 
 _SPOT_TIGHTNESS = {
@@ -50,8 +54,27 @@ class TournamentEquityBot(Bot):
         pot_bucket_edge_step: float = 0.05,
         pot_bucket_all_in_spr: float = 1.25,
         tools=None,
+        postflop_narrowing=None,
+        postflop_betting=None,
+        river_call_margin=None,
+        close_spot_iterations=None,
+        call_mix_band=None,
     ):
         super().__init__("TournamentEquityBot")
+        # Off by default: None keeps every existing bot's estimates unchanged.
+        self.postflop_narrowing = NarrowingConfig.from_mapping(postflop_narrowing)
+        self.postflop_betting = BettingConfig.from_mapping(postflop_betting)
+        # River calls need only the price: no later street to realize equity
+        # on. None keeps the street/spot margin every existing bot uses.
+        self.river_call_margin = None if river_call_margin is None else float(river_call_margin)
+        # Item 8: when a postflop call is within close_spot_band of its
+        # threshold, estimate again with this many Monte Carlo runs (None: off).
+        self.close_spot_iterations = None if close_spot_iterations is None else int(close_spot_iterations)
+        self.close_spot_band = 0.05
+        # Item 5: a postflop call within call_mix_band of its threshold is
+        # mixed: called with probability rising from 0 to 1 across the band.
+        self.call_mix_band = float(call_mix_band or 0.0)
+        self.last_board_keep = 1.0
         self.use_preflop_spot_range = bool(use_preflop_spot_range)
         self.range_profile = str(range_profile or "legacy")
         self.range_influence = range_influence
@@ -81,10 +104,11 @@ class TournamentEquityBot(Bot):
         can_raise = max_raise_extra >= max(1, min_raise)
         required_equity = pot_odds(call_amount, pot_size)
 
+        equity_args = None
         if "hero_equity" in game_state:
             equity = float(game_state["hero_equity"])
         else:
-            equity = estimate_equity(
+            equity_args = dict(
                 hole_cards=hole_cards,
                 board_cards=board_cards,
                 active_players=active_players,
@@ -106,6 +130,7 @@ class TournamentEquityBot(Bot):
                 player_range_sampling=self.player_range_sampling,
                 player_range_sample_config=self.player_range_sample_config,
             )
+            equity = estimate_equity(**equity_args, board_keep=self._board_keep(game_state, street))
 
         payout_pressure = self._payout_pressure(game_state)
         call_margin = self._call_margin(
@@ -191,7 +216,33 @@ class TournamentEquityBot(Bot):
         ):
             return ("raise", max_raise_extra)
 
-        if call_amount > 0 and equity < required_equity + call_margin:
+        if (
+            self.postflop_betting is not None
+            and equity_args is not None
+            and street >= 3
+            and call_amount == 0
+            and can_raise
+        ):
+            return self._ev_bet_or_check(game_state, equity_args, pot_size, min_raise, max_raise_extra, street)
+
+        if (
+            call_amount > 0
+            and street >= 3
+            and equity_args is not None
+            and self.close_spot_iterations
+            and abs(equity - (required_equity + call_margin)) < self.close_spot_band
+        ):
+            close_args = dict(equity_args, iterations=self.close_spot_iterations)
+            equity = estimate_equity(**close_args, board_keep=self._board_keep(game_state, street))
+
+        threshold = required_equity + call_margin
+        if call_amount > 0 and street >= 3 and self.call_mix_band > 0 and abs(equity - threshold) < self.call_mix_band:
+            call_share = 0.5 + (equity - threshold) / (2.0 * self.call_mix_band)
+            if self._decision_rng(game_state).random() >= call_share:
+                return ("fold", 0)
+            if not (can_raise and equity >= raise_threshold):
+                return ("call", 0)
+        elif call_amount > 0 and equity < threshold:
             return ("fold", 0)
 
         if can_raise and equity >= raise_threshold:
@@ -210,6 +261,8 @@ class TournamentEquityBot(Bot):
         return ("call", 0) if call_amount == 0 or equity >= required_equity + call_margin else ("fold", 0)
 
     def _call_margin(self, *, street, active_players, stack_bb, game_state, spot_type, position):
+        if street == 5 and self.river_call_margin is not None:
+            return self.river_call_margin
         base = {
             0: 0.025,
             3: 0.035,
@@ -255,6 +308,84 @@ class TournamentEquityBot(Bot):
         elif stack_bb <= 12:
             base -= 0.04
         return max(0.45, min(0.94, base))
+
+    def _ev_bet_or_check(self, game_state, equity_args, pot_size, min_raise, max_raise_extra, street=3):
+        """Postflop, nothing to call: the bet size (or check) with the best
+        one-street EV against each opponent's continuing range."""
+
+        hero = str(game_state.get("player_id") or "")
+        profiles = game_state.get("postflop_stats") or {}
+        keeps = opponent_keeps(
+            game_state.get("_hand_events") or [],
+            hero,
+            self.postflop_narrowing or NarrowingConfig(),
+            profiles,
+        )
+        keeps = {name: keep for name, keep in keeps.items() if not profiles or name in profiles}
+
+        def equity_for(shares):
+            rounded = tuple(max(0.05, round(round(share / 0.05) * 0.05, 2)) for share in shares)
+            return estimate_equity(**equity_args, board_keep=rounded)
+
+        choice = choose_bet(
+            pot=pot_size,
+            max_bet=max_raise_extra,
+            min_bet=max(1, min_raise),
+            current_keeps=keeps,
+            profiles=profiles,
+            equity=equity_for,
+            config=self.postflop_betting,
+            rng=self._decision_rng(game_state),
+            leading=aggressor_behind(
+                game_state.get("_hand_events") or [],
+                hero,
+                {3: "flop", 4: "turn", 5: "river"}.get(street, "flop"),
+            ),
+        )
+        if "_bot_tool_event" not in game_state:
+            game_state["_bot_tool_event"] = {
+                "tool": "postflop_ev",
+                "choice": round(choice.size, 2),
+                "options": dict(choice.options),
+            }
+        if choice.amount > 0:
+            return ("raise", choice.amount)
+        return ("call", 0)
+
+    def _decision_rng(self, game_state):
+        """A random stream for mixing, seeded by this decision's public state
+        and hole cards: reproducible, different from hand to hand, and it
+        leaves the global stream (other bots' noise) untouched."""
+
+        events = game_state.get("_hand_events") or []
+        hand_id = next((event.get("hand_id") for event in events if event.get("hand_id") is not None), None)
+        key = repr((
+            str(game_state.get("player_id") or ""),
+            hand_id,
+            len(events),
+            tuple(str(card) for card in game_state.get("hole_cards", []) or []),
+            tuple(str(card) for card in game_state.get("board_cards", []) or []),
+            int(game_state.get("pot_size", 0) or 0),
+            int(game_state.get("call_amount", 0) or 0),
+        ))
+        return random.Random(key)
+
+    def _board_keep(self, game_state, street):
+        """Share of the opponent range still plausible after their postflop
+        actions in this hand (1.0 preflop or with narrowing off)."""
+
+        keep = 1.0
+        narrowing = self.postflop_narrowing
+        facing_bet = int(game_state.get("call_amount", 0) or 0) > 0
+        if narrowing is not None and street >= 3 and (narrowing.apply_when == "always" or facing_bet):
+            keep = keep_fraction(
+                game_state.get("_hand_events"),
+                str(game_state.get("player_id") or ""),
+                self.postflop_narrowing,
+                game_state.get("postflop_stats") or None,
+            )
+        self.last_board_keep = keep
+        return keep
 
     def _should_jam(self, *, equity, jam_threshold, stack_bb, stack_size, call_amount):
         if equity < jam_threshold:
@@ -602,6 +733,8 @@ class AdaptiveTournamentICMEquityBot(TournamentICMEquityBot):
         self.name = "AdaptiveTournamentICMEquityBot"
 
     def _call_margin(self, *, street, active_players, stack_bb, game_state, spot_type, position):
+        if street == 5 and self.river_call_margin is not None:
+            return self.river_call_margin
         margin = super()._call_margin(
             street=street,
             active_players=active_players,
@@ -710,6 +843,11 @@ class ConfiguredTournamentEquityBot(TournamentEquityBot):
         pot_bucket_edge_step: float = 0.05,
         pot_bucket_all_in_spr: float = 1.25,
         tools=None,
+        postflop_narrowing=None,
+        postflop_betting=None,
+        river_call_margin=None,
+        close_spot_iterations=None,
+        call_mix_band=None,
     ):
         super().__init__(
             use_preflop_spot_range=use_preflop_spot_range,
@@ -722,6 +860,11 @@ class ConfiguredTournamentEquityBot(TournamentEquityBot):
             pot_bucket_edge_step=pot_bucket_edge_step,
             pot_bucket_all_in_spr=pot_bucket_all_in_spr,
             tools=[] if tools is None else tools,
+            postflop_narrowing=postflop_narrowing,
+            postflop_betting=postflop_betting,
+            river_call_margin=river_call_margin,
+            close_spot_iterations=close_spot_iterations,
+            call_mix_band=call_mix_band,
         )
         self.name = "ConfiguredTournamentEquityBot"
 
