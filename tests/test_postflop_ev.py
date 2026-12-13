@@ -218,3 +218,20 @@ def test_close_calls_are_mixed_and_reproducible():
     assert "fold" in actions and len(set(actions)) > 1
     state = _river_call_state(400)
     assert bot.get_action(dict(state)) == bot.get_action(dict(state))
+
+
+def test_a_committed_call_drops_the_margin_but_a_deep_one_keeps_it(monkeypatch):
+    import players.tournament_equity_bot as module
+
+    monkeypatch.setattr(module, "estimate_equity", lambda **kwargs: 0.28)  # price is 0.25
+    bot = module.ConfiguredTournamentEquityBot(committed_spr=1.5)
+    plain = module.ConfiguredTournamentEquityBot()
+
+    def act(player, stack):
+        state = _river_call_state(300)
+        state["stack_size"] = stack
+        return player.get_action(state)[0]
+
+    assert act(bot, 300) == "call"       # all-in call: equity beats the price
+    assert act(plain, 300) == "fold"     # old margin (river + 3-bet pot) folds it
+    assert act(bot, 30000) == "fold"     # deep stacks keep the margin

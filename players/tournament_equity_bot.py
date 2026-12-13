@@ -59,6 +59,7 @@ class TournamentEquityBot(Bot):
         river_call_margin=None,
         close_spot_iterations=None,
         call_mix_band=None,
+        committed_spr=None,
     ):
         super().__init__("TournamentEquityBot")
         # Off by default: None keeps every existing bot's estimates unchanged.
@@ -74,6 +75,10 @@ class TournamentEquityBot(Bot):
         # Item 5: a postflop call within call_mix_band of its threshold is
         # mixed: called with probability rising from 0 to 1 across the band.
         self.call_mix_band = float(call_mix_band or 0.0)
+        # A postflop call that leaves less than committed_spr pots behind gets
+        # its (positive) call margin scaled down toward 0: with most of the
+        # stack in, the bot calls whenever its equity beats the price.
+        self.committed_spr = float(committed_spr or 0.0)
         self.last_board_keep = 1.0
         self.use_preflop_spot_range = bool(use_preflop_spot_range)
         self.range_profile = str(range_profile or "legacy")
@@ -187,6 +192,9 @@ class TournamentEquityBot(Bot):
         equity = context.equity
         required_equity = context.required_equity
         call_margin = context.call_margin
+        if self.committed_spr > 0 and street >= 3 and call_amount > 0 and call_margin > 0:
+            spr_after = max(0, stack_size - call_amount) / max(1, pot_size + call_amount)
+            call_margin *= min(1.0, spr_after / self.committed_spr)
         raise_threshold = context.raise_threshold
         jam_threshold = context.jam_threshold
 
@@ -848,6 +856,7 @@ class ConfiguredTournamentEquityBot(TournamentEquityBot):
         river_call_margin=None,
         close_spot_iterations=None,
         call_mix_band=None,
+        committed_spr=None,
     ):
         super().__init__(
             use_preflop_spot_range=use_preflop_spot_range,
@@ -865,6 +874,7 @@ class ConfiguredTournamentEquityBot(TournamentEquityBot):
             river_call_margin=river_call_margin,
             close_spot_iterations=close_spot_iterations,
             call_mix_band=call_mix_band,
+            committed_spr=committed_spr,
         )
         self.name = "ConfiguredTournamentEquityBot"
 
