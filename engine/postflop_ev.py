@@ -50,6 +50,14 @@ class BettingConfig:
     # share of the pot of the best one may be played, weighted by closeness.
     # 0 always plays the best option.
     mix_band_pot: float = 0.0
+    # Flop c-bets by board texture (engine.board_texture): texture ->
+    # {"sizes": [pot fractions], "check_bonus": share of the pot added to
+    # checking's EV}. The preflop raiser, first in or checked to on the flop,
+    # bets from that texture's sizes and checks more where solvers do (ace-high
+    # and monotone boards). A "3bet:<texture>" key applies in 3-bet pots, a
+    # plain one in single-raised pots; a pot type without an entry uses the
+    # plain sizes. Empty: the plain sizes everywhere.
+    flop_cbet: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | bool | None) -> "BettingConfig | None":
@@ -67,6 +75,22 @@ class BettingConfig:
             values["sizes"] = tuple(float(size) for size in values["sizes"])
             if not values["sizes"] or min(values["sizes"]) <= 0:
                 raise ValueError("postflop_betting.sizes must be positive pot fractions")
+        if "flop_cbet" in values:
+            from engine.board_texture import TEXTURES
+
+            table = {}
+            for texture, entry in dict(values["flop_cbet"]).items():
+                if texture.removeprefix("3bet:") not in TEXTURES:
+                    raise ValueError(f"postflop_betting.flop_cbet: unknown texture {texture!r}")
+                entry = dict(entry)
+                extra = set(entry) - {"sizes", "check_bonus"}
+                if extra:
+                    raise ValueError(f"postflop_betting.flop_cbet.{texture}: unknown keys {sorted(extra)}")
+                sizes = tuple(float(size) for size in entry.get("sizes", values.get("sizes", cls.sizes)))
+                if not sizes or min(sizes) <= 0:
+                    raise ValueError(f"postflop_betting.flop_cbet.{texture}.sizes must be positive pot fractions")
+                table[texture] = {"sizes": sizes, "check_bonus": float(entry.get("check_bonus", 0.0))}
+            values["flop_cbet"] = table
         return cls(**values)
 
 
@@ -140,6 +164,7 @@ def choose_bet(
     config: BettingConfig,
     leading: bool = False,
     rng: Optional[random.Random] = None,
+    cbet_texture: Optional[str] = None,
 ) -> BetChoice:
     """Best of checking and each bet size.
 
@@ -147,7 +172,9 @@ def choose_bet(
     preflop range). ``equity(keeps)`` estimates hero's equity with one range
     share per opponent. ``leading``: the last street's aggressor is still to
     act behind (see ``aggressor_behind``). ``rng`` draws among near-best
-    options when ``config.mix_band_pot`` > 0.
+    options when ``config.mix_band_pot`` > 0. ``cbet_texture``: the flop's
+    texture when hero is the preflop raiser c-betting the flop (uses
+    ``config.flop_cbet``).
     """
 
     names = sorted(current_keeps)
@@ -155,14 +182,21 @@ def choose_bet(
         return BetChoice(0.0, 0, 0.0, 0.0)
     now = tuple(current_keeps[name] for name in names)
     equity_now = equity(now)
+    sizes = config.sizes
     check_ev = equity_now * pot * config.check_realization
+    texture = config.flop_cbet.get(cbet_texture) if cbet_texture else None
+    if texture:
+        sizes = texture["sizes"]
+        check_ev += texture["check_bonus"] * pot
     best = BetChoice(0.0, 0, check_ev, check_ev, {"check": round(check_ev, 1)})
+    if texture:
+        best.options["texture"] = cbet_texture
     if leading and equity_now < config.lead_min_equity:
         best.options["lead"] = "checks to the aggressor"
         return best
     seen_amounts = set()
     candidates = [(0.0, 0, check_ev)]
-    for size in config.sizes:
+    for size in sizes:
         amount = int(round(pot * size))
         amount = max(min_bet, min(max_bet, amount))
         if amount <= 0 or amount in seen_amounts:

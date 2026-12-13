@@ -25,6 +25,7 @@ ALLOWED_MODULES = {
     # (game_state["_hand_events"]); no engine state.
     'engine.range_narrowing',
     'engine.postflop_ev',  # pure bet/check EV model over the same inputs
+    'engine.board_texture',  # pure flop texture classifier (cards only)
 }
 
 def load_bots(players_dir="players"):

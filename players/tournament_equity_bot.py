@@ -11,6 +11,7 @@ from engine.bot_tools import (
 from engine.icm import calculate_exact_icm
 from engine.player_interface import Bot
 from engine.pokerstove_equity import estimate_equity, pot_odds
+from engine.board_texture import flop_texture
 from engine.postflop_ev import BettingConfig, aggressor_behind, choose_bet
 from engine.range_narrowing import NarrowingConfig, keep_fraction, opponent_keeps
 
@@ -349,6 +350,7 @@ class TournamentEquityBot(Bot):
                 hero,
                 {3: "flop", 4: "turn", 5: "river"}.get(street, "flop"),
             ),
+            cbet_texture=self._cbet_texture(game_state, hero, street),
         )
         if "_bot_tool_event" not in game_state:
             game_state["_bot_tool_event"] = {
@@ -359,6 +361,26 @@ class TournamentEquityBot(Bot):
         if choice.amount > 0:
             return ("raise", choice.amount)
         return ("call", 0)
+
+    def _cbet_texture(self, game_state, hero, street):
+        """The flop's texture when hero made the last preflop raise and may
+        c-bet now; None otherwise (or when no texture table is configured)."""
+
+        config = self.postflop_betting
+        if street != 3 or config is None or not config.flop_cbet:
+            return None
+        board = list(game_state.get("board_cards", []) or [])
+        if len(board) != 3:
+            return None
+        raiser, raises = None, 0
+        for event in game_state.get("_hand_events") or []:
+            if event.get("type") == "hand_start":
+                raiser, raises = None, 0
+            elif event.get("type") == "action" and event.get("street") == "preflop" and event.get("action") == "raise":
+                raiser, raises = str(event.get("player") or ""), raises + 1
+        if raiser != hero:
+            return None
+        return ("3bet:" if raises >= 2 else "") + flop_texture(board)
 
     def _decision_rng(self, game_state):
         """A random stream for mixing, seeded by this decision's public state
