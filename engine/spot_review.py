@@ -189,6 +189,8 @@ def format_row(row: Mapping[str, Any]) -> str:
                         for a in review["actions"] if a["freq"] >= 0.01)
         taken = review.get("taken")
         did = f"  you: {taken['a']}{'' if taken['a'] in ('check', 'call', 'fold') else ' ' + format(taken['to'], 'g')}" if taken else ""
+        if review.get("loss_bb", 0) >= 0.05:
+            did += f" (-{review['loss_bb']:.2f})"
         note = f"  ~approx: {review['approx']}" if review.get("approx") else ""
         return f"{where}  -> {review['recommend']}{' (mixed)' if review['mixed'] else ''}  |  {mix}{did}{note}"
     if review["status"] != "ok":
@@ -196,6 +198,10 @@ def format_row(row: Mapping[str, Any]) -> str:
     mix = "  ".join(f"{a['label']} {a['freq']:.0%} ({a['ev_bb']:+.2f})" if a["ev_bb"] is not None else f"{a['label']} {a['freq']:.0%}"
                     for a in review["actions"] if a["freq"] >= 0.01)
     note = f"  ~approx: {review['approx']}" if review.get("approx") else ""
+    if review.get("taken_label"):
+        note = f"  you: {review['taken_label']}" + (f" (-{review['loss_bb']:.2f})" if review.get("loss_bb", 0) >= 0.05 else "") + note
+    elif review.get("taken"):
+        note = f"  you: {review['taken']['a']}" + note
     return f"{head} pre   [{describe_line(review['line'])}]  -> {review['recommend']}{' (mixed)' if review['mixed'] else ''}  |  {mix}{note}"
 
 
@@ -484,6 +490,100 @@ def review_postflop(server: Server, hands: List[List[Dict[str, Any]]], gtopen: P
             }
 
 
+# ------------------------------------------------------- hero's actions --
+
+FOLLOW_S = 40  # look this long after a decision for what the hero did
+
+
+def _fingerprint(spot: Mapping[str, Any]) -> Dict[int, float]:
+    return {p["seat_index"]: float(p["stack_bb"]) for p in spot.get("players") or []
+            if p.get("seat_index") and p.get("stack_bb") is not None}
+
+
+def _same_table(a: Dict[int, float], b: Dict[int, float]) -> bool:
+    shared = [seat for seat in a if seat in b]
+    same = sum(1 for seat in shared if abs(a[seat] - b[seat]) <= 0.25)
+    return len(shared) >= 3 and same >= len(shared) - 1
+
+
+def read_taken(frames: List[Dict[str, Any]], row: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """What the hero did at a decision, from the frames after it.
+
+    A frame of the same table (same hole cards, or the same opponents'
+    stacks when the hero's cards are gone) with the hero's cards gone is a
+    fold; a bigger bet in front of the hero is a call or raise to it; a new
+    board card or a new pot with nothing in front is a check or call.
+    """
+
+    spot = row["spot_state"]
+    cards = sorted(spot["hero"].get("hole_cards") or [])
+    if len(cards) != 2:
+        return None
+    board = spot.get("board") or []
+    bet0 = float(spot["hero"].get("current_bet_bb") or 0.0)
+    call = float(spot.get("call_amount_bb") or 0.0)
+    pot0 = spot.get("pot_bb")
+    print_ = _fingerprint(spot)
+    for frame in frames:
+        if frame["t"] <= row["t_end"] or frame["t"] > row["t_end"] + FOLLOW_S:
+            continue
+        state = frame["spot_state"]
+        hero = state["hero"]
+        mine = sorted(hero.get("hole_cards") or [])
+        if mine and mine != cards:
+            continue  # the other table
+        if not mine and not _same_table(print_, _fingerprint(state)):
+            continue
+        if not mine:
+            if hero.get("status") in ("folded", "empty") and not state.get("board"):
+                return {"a": "fold", "to": bet0}
+            if hero.get("status") in ("folded", "empty"):
+                return {"a": "fold", "to": bet0} if (state.get("board") or []) == board else None
+            continue
+        if state.get("hero_decision") and (state.get("board") or []) == board and state.get("pot_bb") == pot0:
+            continue  # still deciding
+        bet = float(hero.get("current_bet_bb") or 0.0)
+        new_board = state.get("board") or []
+        if len(new_board) > len(board):
+            return {"a": "call" if call > 0 else "check", "to": bet0 + call}
+        if bet > bet0 + call + 0.25:
+            return {"a": "raise" if (call > 0 or not board) else "bet", "to": bet}
+        if call > 0 and bet >= bet0 + call - 0.25:
+            return {"a": "call", "to": bet0 + call}
+    return None
+
+
+def _tree_index(actions: List[Mapping[str, Any]], taken: Mapping[str, Any]) -> Optional[int]:
+    kinds = [a["kind"] for a in actions]
+    if taken["a"] in ("fold", "check", "call"):
+        if taken["a"] in kinds:
+            return kinds.index(taken["a"])
+        if taken["a"] == "check" and "call" in kinds:
+            return kinds.index("call")
+        return None
+    sized = [i for i, a in enumerate(actions) if a["kind"] in ("bet", "raise", "jam", "allin") and a.get("to") is not None]
+    if not sized:
+        return None
+    return min(sized, key=lambda i: abs(float(actions[i]["to"]) - taken["to"]))
+
+
+def grade(review: Dict[str, Any]) -> None:
+    """Add the solver's view of the hero's action: its share and EV loss."""
+
+    taken = review.get("taken")
+    if review.get("status") != "ok" or not taken:
+        return
+    index = _tree_index(review["actions"], taken)
+    if index is None:
+        return
+    chosen = review["actions"][index]
+    review["taken_label"] = chosen["label"]
+    review["taken_freq"] = chosen["freq"]
+    evs = [a["ev_bb"] for a in review["actions"] if a["ev_bb"] is not None and (a["freq"] >= 0.01 or a is chosen)]
+    if chosen["ev_bb"] is not None and evs:
+        review["loss_bb"] = max(0.0, max(evs) - chosen["ev_bb"])
+
+
 def main(argv: List[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("decisions", help="*.decisions.jsonl from recognition.tools.video_spots")
@@ -515,6 +615,16 @@ def main(argv: List[str] | None = None) -> None:
             rows.append(row)
     if not args.no_postflop:
         review_postflop(server, group_hands(rows), Path(args.gtopen), args.name, args.target, args.iterations)
+    frames_path = Path(args.decisions.replace(".decisions.jsonl", ".jsonl"))
+    frames = []
+    if frames_path.exists() and frames_path != Path(args.decisions):
+        with open(frames_path, encoding="utf-8") as handle:
+            frames = [json.loads(line) for line in handle]
+    for row in rows:
+        review = row["review"]
+        if review.get("status") == "ok" and not review.get("taken") and frames:
+            review["taken"] = read_taken(frames, row)
+        grade(review)
     for row in rows:
         print(format_row(row))
     pre = [r for r in rows if r["street"] == "preflop"]
@@ -524,6 +634,20 @@ def main(argv: List[str] | None = None) -> None:
     approx = [r for r in ok_pre if r["review"].get("approx")]
     print(f"\n{len(rows)} hero decisions: {len(pre)} preflop ({len(ok_pre)} answered, {len(approx)} approximate), "
           f"{len(post)} postflop ({len(ok_post)} solved)")
+    graded = [r for r in rows if "loss_bb" in r["review"]]
+    if graded:
+        lost = sum(r["review"]["loss_bb"] for r in graded)
+        off = [r for r in graded if r["review"]["taken_freq"] < 0.05]
+        print(f"your action read at {len(graded)} solved spots: {len(off)} the solver plays under 5%, "
+              f"{lost:.2f} bb given up in total vs the solver's best")
+        for r in sorted(graded, key=lambda r: -r["review"]["loss_bb"])[:8]:
+            rv = r["review"]
+            if rv["loss_bb"] < 0.05:
+                break
+            hero = r["spot_state"]["hero"]
+            print(f"  {rv['loss_bb']:5.2f} bb  {int(r['t_start']) // 60:2d}:{int(r['t_start']) % 60:02d} "
+                  f"{hero['position']} {''.join(hero['hole_cards'])} {r['street']}: you {rv['taken_label']} "
+                  f"({rv['taken_freq']:.0%} in the solver), solver {rv['recommend']}")
     if args.out:
         with open(args.out, "w", encoding="utf-8") as handle:
             for row in rows:
