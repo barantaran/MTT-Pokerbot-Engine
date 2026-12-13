@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Mapping, Optional
 
 from pathlib import Path
 
+from engine import review_report
 from engine.solver_check import (
     LAB_POSITIONS,
     POSTFLOP_ORDER,
@@ -99,7 +100,35 @@ def preflop_steps(spot: Mapping[str, Any]) -> Optional[List[Dict[str, Any]]]:
     return None
 
 
-def review_preflop(server: Server, spot: Mapping[str, Any]) -> Dict[str, Any]:
+LIMP_MODEL = "Data · CoinPoker · NL10 · Very loose-passive"
+
+
+def limp_save_name(base: str, position: str) -> str:
+    """The preflop game where `position` plays the limper model."""
+
+    return f"{base}_limp_vs_{position}"
+
+
+class Games:
+    """Loads preflop games into the one server session on demand."""
+
+    def __init__(self, server: Server, base: str):
+        self.server = server
+        self.base = base
+        self.loaded: Optional[str] = None
+        self.saves = set(server.call("GET", "/api/preflop/saves") or [])
+
+    def use(self, name: str) -> bool:
+        if name not in self.saves:
+            return False
+        if self.loaded != name:
+            self.server.call("POST", "/api/preflop/load", {"name": name})
+            self.server._cache.clear()
+            self.loaded = name
+        return True
+
+
+def review_preflop(server: Server, spot: Mapping[str, Any], keep_limps: bool = False) -> Dict[str, Any]:
     hero = spot["hero"]
     cards = hero.get("hole_cards") or []
     if len(cards) != 2:
@@ -114,14 +143,14 @@ def review_preflop(server: Server, spot: Mapping[str, Any]) -> Dict[str, Any]:
     }
     walk = walk_preflop(server, hand, scored=set())
     limpers = limps(steps)
-    if walk["cut"] and limpers:
+    if walk["cut"] and limpers and not keep_limps:
         # The solution has no limps: answer as if the limpers had folded.
         hand["streets"]["preflop"] = [
             dict(s, a="fold", to=0.0) if s["p"] in limpers and s["a"] == "call" and s["to"] <= 1.0 else s
             for s in steps
         ]
         walk = walk_preflop(server, hand, scored=set())
-    else:
+    elif not keep_limps:
         limpers = []
     if walk["cut"]:
         return {"status": "skipped", "why": f"solution has no such line ({walk['cut']['why']})", "line": steps}
@@ -153,8 +182,34 @@ def review_preflop(server: Server, spot: Mapping[str, Any]) -> Dict[str, Any]:
         "recommend": best["label"],
         "mixed": len(played) > 1,
         "ev_spread_bb": (max(evs) - min(evs)) if evs else None,
-        "approx": f"{len(limpers)} limper(s) taken as folded" if limpers else None,
+        "approx": (None if keep_limps else f"{len(limpers)} limper(s) taken as folded") if limpers else None,
+        "model": f"{limpers[0]} limps as {LIMP_MODEL.split(' · ', 1)[1]}" if keep_limps and limpers else None,
     }
+
+
+def review_limped(games: Games, rows: List[Dict[str, Any]]) -> int:
+    """Answer the limped spots again in a game where the first limper plays
+    the limper model, instead of treating the limpers as folded."""
+
+    redone = 0
+    by_limper: Dict[str, List[Dict[str, Any]]] = {}
+    for row in rows:
+        if row["street"] != "preflop" or not (row["review"].get("approx") or "").endswith("taken as folded"):
+            continue
+        steps = row["review"].get("line") or preflop_steps(row["spot_state"]) or []
+        limpers = limps(steps)
+        if limpers:
+            by_limper.setdefault(limpers[0], []).append(row)
+    for position, group in sorted(by_limper.items()):
+        if not games.use(limp_save_name(games.base, position)):
+            continue
+        for row in group:
+            review = review_preflop(games.server, row["spot_state"], keep_limps=True)
+            if review.get("status") == "ok":
+                review["base_answer"] = row["review"]["recommend"]
+                row["review"] = review
+                redone += 1
+    return redone
 
 
 def limps(steps: List[Mapping[str, Any]]) -> List[str]:
@@ -202,6 +257,8 @@ def format_row(row: Mapping[str, Any]) -> str:
     mix = "  ".join(f"{a['label']} {a['freq']:.0%} ({a['ev_bb']:+.2f})" if a["ev_bb"] is not None else f"{a['label']} {a['freq']:.0%}"
                     for a in review["actions"] if a["freq"] >= 0.01)
     note = f"  ~approx: {review['approx']}" if review.get("approx") else ""
+    if review.get("model"):
+        note = f"  ~model: {review['model']}"
     if review.get("taken_label"):
         note = f"  you: {review['taken_label']}" + (f" (-{review['loss_bb']:.2f})" if review.get("loss_bb", 0) >= 0.05 else "") + note
         if review.get("size_note"):
@@ -676,18 +733,17 @@ def main(argv: List[str] | None = None) -> None:
     parser.add_argument("--preflop-save", default="bot_sizes_6max_100bb")
     parser.add_argument("--name", default="spot_review", help="GTOpen hands session for the postflop solves")
     parser.add_argument("--no-postflop", action="store_true", help="answer preflop spots only")
-    parser.add_argument("--target", type=float, default=0.5, help="flop accuracy, % of the pot")
+    parser.add_argument("--target", type=float, default=0.5, help="flop accuracy, %% of the pot")
     parser.add_argument("--iterations", type=int, default=400)
     parser.add_argument("--out", help="write the reviews as JSONL here")
+    parser.add_argument("--html", help="write a report page here")
+    parser.add_argument("--videos", help="folder with the recording, to embed it in the report page")
     args = parser.parse_args(argv)
 
     server = Server(args.server)
-    try:
-        server.call("POST", "/api/preflop/node", {"path": []})
-    except RuntimeError as error:
-        if "no preflop game" not in str(error):
-            raise
-        server.call("POST", "/api/preflop/load", {"name": args.preflop_save})
+    games = Games(server, args.preflop_save)
+    if not games.use(args.preflop_save):
+        raise SystemExit(f"no preflop save named {args.preflop_save}")
 
     rows = []
     with open(args.decisions, encoding="utf-8") as handle:
@@ -697,6 +753,10 @@ def main(argv: List[str] | None = None) -> None:
             row["review"] = (review_preflop(server, row["spot_state"]) if row["street"] == "preflop"
                              else {"status": "pending", "why": "postflop not solved (--no-postflop)"})
             rows.append(row)
+    redone = review_limped(games, rows)
+    if redone:
+        print(f"{redone} limped spot(s) answered in games with the limper modelled")
+    games.use(args.preflop_save)
     if not args.no_postflop:
         review_postflop(server, group_hands(rows), Path(args.gtopen), args.name, args.target, args.iterations)
     frames_path = Path(args.decisions.replace(".decisions.jsonl", ".jsonl"))
@@ -736,12 +796,27 @@ def main(argv: List[str] | None = None) -> None:
             print(f"  {rv['loss_bb']:5.2f} bb  {int(r['t_start']) // 60:2d}:{int(r['t_start']) % 60:02d} "
                   f"{hero['position']} {''.join(hero['hole_cards'])} {r['street']}: you {rv['taken_label']} "
                   f"({rv['taken_freq']:.0%} in the solver), solver {rv['recommend']}")
+    for index, hand in enumerate(group_hands(rows)):
+        for row in hand:
+            row["hand"] = index
+    report = [report_row(row) for row in rows]
     if args.out:
         with open(args.out, "w", encoding="utf-8") as handle:
-            for row in rows:
-                handle.write(json.dumps({"t": row["t_start"], "street": row["street"],
-                                         "hero": row["spot_state"]["hero"], "board": row["spot_state"].get("board"),
-                                         "review": row["review"]}) + "\n")
+            for row in report:
+                handle.write(json.dumps(row) + "\n")
+    if args.html:
+        video = None
+        if frames and args.videos:
+            video = Path(args.videos) / frames[0]["video"]
+        review_report.write(args.html, report, f"Session review · {Path(args.decisions).name.split('.')[0]}", video)
+        print(f"report page: {args.html}")
+
+
+def report_row(row: Mapping[str, Any]) -> Dict[str, Any]:
+    spot = row["spot_state"]
+    return {"t": row["t_start"], "hand": row.get("hand", 0), "street": row["street"], "hero": spot["hero"],
+            "board": spot.get("board"), "pot_bb": spot.get("pot_bb"), "call_bb": spot.get("call_amount_bb"),
+            "review": row["review"]}
 
 
 if __name__ == "__main__":
