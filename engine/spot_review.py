@@ -191,7 +191,11 @@ def format_row(row: Mapping[str, Any]) -> str:
         did = f"  you: {taken['a']}{'' if taken['a'] in ('check', 'call', 'fold') or taken.get('to') is None else ' ' + format(taken['to'], 'g')}" if taken else ""
         if review.get("loss_bb", 0) >= 0.05:
             did += f" (-{review['loss_bb']:.2f})"
+        if review.get("size_note"):
+            did += f" [{review['size_note']}]"
         note = f"  ~approx: {review['approx']}" if review.get("approx") else ""
+        if review.get("unsettled"):
+            did += "  ?solver unsettled here: its EVs and mix disagree"
         return f"{where}  -> {review['recommend']}{' (mixed)' if review['mixed'] else ''}  |  {mix}{did}{note}"
     if review["status"] != "ok":
         return f"{head} pre   {review['why']}"
@@ -200,8 +204,12 @@ def format_row(row: Mapping[str, Any]) -> str:
     note = f"  ~approx: {review['approx']}" if review.get("approx") else ""
     if review.get("taken_label"):
         note = f"  you: {review['taken_label']}" + (f" (-{review['loss_bb']:.2f})" if review.get("loss_bb", 0) >= 0.05 else "") + note
+        if review.get("size_note"):
+            note += f" [{review['size_note']}]"
     elif review.get("taken"):
         note = f"  you: {review['taken']['a']}" + note
+    if review.get("unsettled"):
+        note += "  ?solver unsettled here: its EVs and mix disagree"
     return f"{head} pre   [{describe_line(review['line'])}]  -> {review['recommend']}{' (mixed)' if review['mixed'] else ''}  |  {mix}{note}"
 
 
@@ -645,9 +653,19 @@ def grade(review: Dict[str, Any]) -> None:
     chosen = review["actions"][index]
     review["taken_label"] = chosen["label"]
     review["taken_freq"] = chosen["freq"]
-    evs = [a["ev_bb"] for a in review["actions"] if a["ev_bb"] is not None and (a["freq"] >= 0.01 or a is chosen)]
-    if chosen["ev_bb"] is not None and evs:
-        review["loss_bb"] = max(0.0, max(evs) - chosen["ev_bb"])
+    if taken["a"] in ("bet", "raise") and taken.get("to") and chosen.get("to") and abs(taken["to"] - chosen["to"]) > 0.25 * chosen["to"]:
+        review["size_note"] = f"size {taken['to']:g} where the solver's is {chosen['to']:g}"
+    priced = [a for a in review["actions"] if a["ev_bb"] is not None and (a["freq"] >= 0.01 or a is chosen)]
+    if chosen["ev_bb"] is None or not priced:
+        return
+    top = max(priced, key=lambda a: a["freq"])
+    best = max(a["ev_bb"] for a in priced)
+    if best - top["ev_bb"] > 0.02:
+        # the strategy and its own EVs disagree here: the solve is not
+        # settled at this node, so no loss is claimed
+        review["unsettled"] = True
+        return
+    review["loss_bb"] = max(0.0, best - chosen["ev_bb"])
 
 
 def main(argv: List[str] | None = None) -> None:
@@ -701,6 +719,9 @@ def main(argv: List[str] | None = None) -> None:
     approx = [r for r in ok_pre if r["review"].get("approx")]
     print(f"\n{len(rows)} hero decisions: {len(pre)} preflop ({len(ok_pre)} answered, {len(approx)} approximate), "
           f"{len(post)} postflop ({len(ok_post)} solved)")
+    unsettled = [r for r in rows if r["review"].get("unsettled")]
+    if unsettled:
+        print(f"{len(unsettled)} spot(s) where the solver's mix and EVs disagree: frequencies shown, no loss claimed")
     graded = [r for r in rows if "loss_bb" in r["review"]]
     if graded:
         lost = sum(r["review"]["loss_bb"] for r in graded)
