@@ -56,6 +56,7 @@ class TableStatsTracker:
         # Per player, postflop decisions: unbet pots (check or bet) and pots
         # facing a bet (fold, call or raise). Counted per action, not per hand.
         self._postflop: Dict[str, Dict[str, int]] = {}
+        self._postflop_by_street: Dict[Tuple[str, str], Dict[str, int]] = {}
 
     def observe_event(self, event: Dict[str, Any]) -> None:
         event_type = str(event.get("type", "") or "")
@@ -91,11 +92,17 @@ class TableStatsTracker:
                 self._postflop_raise_count += 1
             elif action == "call" and amount > 0:
                 self._postflop_call_count += 1
-            self._observe_postflop_action(player, action, int(event.get("call_amount", 0) or 0))
+            self._observe_postflop_action(player, action, int(event.get("call_amount", 0) or 0), street)
 
-    def _observe_postflop_action(self, player: str, action: str, call_amount: int) -> None:
-        row = self._postflop.setdefault(
-            player, {"unbet": 0, "bets": 0, "faced": 0, "folds": 0, "calls": 0, "raises": 0}
+    def _observe_postflop_action(self, player: str, action: str, call_amount: int, street: str = "") -> None:
+        self._count_postflop_action(self._postflop, player, action, call_amount)
+        if street:
+            self._count_postflop_action(self._postflop_by_street, (player, street), action, call_amount)
+
+    @staticmethod
+    def _count_postflop_action(rows: Dict[Any, Dict[str, int]], key: Any, action: str, call_amount: int) -> None:
+        row = rows.setdefault(
+            key, {"unbet": 0, "bets": 0, "faced": 0, "folds": 0, "calls": 0, "raises": 0}
         )
         if call_amount <= 0:
             row["unbet"] += 1
@@ -162,9 +169,18 @@ class TableStatsTracker:
 
         bet_rate: bets when no one has bet yet on the street. continue_vs_bet:
         calls and raises when facing a bet; raise_vs_bet: raises alone.
+        by_street: the same for each of flop, turn and river.
         """
 
-        row = self._postflop.get(str(player or ""), {})
+        name = str(player or "")
+        snapshot = self._postflop_rates(self._postflop.get(name, {}))
+        snapshot["by_street"] = {
+            street: self._postflop_rates(self._postflop_by_street.get((name, street), {}))
+            for street in ("flop", "turn", "river")
+        }
+        return snapshot
+
+    def _postflop_rates(self, row: Dict[str, int]) -> Dict[str, Any]:
         unbet = int(row.get("unbet", 0))
         faced = int(row.get("faced", 0))
         return {

@@ -244,3 +244,34 @@ def test_bluffs_in_the_river_range_raise_a_bluff_catcher():
     value_only = estimate_equity(hole, board, 2, opponent_range_pct=0.4, board_keep=(0.2,))
     polarized = estimate_equity(hole, board, 2, opponent_range_pct=0.4, board_keep=((0.2, 0.3),))
     assert polarized > value_only + 0.15
+
+
+def test_postflop_snapshot_splits_rates_by_street():
+    from engine.game_stats import TableStatsTracker
+
+    tracker = TableStatsTracker()
+    events = [{"type": "hand_start", "hand_id": 1, "players": [{"name": "a"}, {"name": "b"}]}]
+    for street, action in (("flop", "call"), ("turn", "call"), ("river", "fold"), ("river", "fold")):
+        events.append({"type": "action", "hand_id": 1, "player": "a", "street": street,
+                       "action": action, "amount": 10 if action == "call" else 0, "call_amount": 10})
+    for event in events:
+        tracker.observe_event(event)
+    snap = tracker.postflop_snapshot("a")
+    assert snap["faced_bets"] == 4 and snap["continue_vs_bet"] == 0.5
+    assert snap["by_street"]["flop"]["continue_vs_bet"] == 1.0
+    assert snap["by_street"]["river"]["faced_bets"] == 2
+    assert snap["by_street"]["river"]["continue_vs_bet"] == 0.0
+
+
+def test_street_profile_blends_street_rate_with_overall():
+    from engine.range_narrowing import street_profile
+
+    profile = {"faced_bets": 100, "continue_vs_bet": 0.6, "unbet_decisions": 0, "bet_rate": 0.0,
+               "raise_vs_bet": 0.1,
+               "by_street": {"river": {"faced_bets": 20, "continue_vs_bet": 0.3, "raise_vs_bet": 0.1,
+                                       "unbet_decisions": 0, "bet_rate": 0.0}}}
+    assert street_profile(profile, "river", 0.0) is profile
+    river = street_profile(profile, "river", 20.0)
+    assert abs(river["continue_vs_bet"] - 0.45) < 1e-9
+    assert river["faced_bets"] == 100
+    assert street_profile(profile, "flop", 20.0) == profile

@@ -351,6 +351,7 @@ class TournamentEquityBot(Bot):
                 {3: "flop", 4: "turn", 5: "river"}.get(street, "flop"),
             ),
             cbet_texture=self._cbet_texture(game_state, hero, street),
+            street={3: "flop", 4: "turn", 5: "river"}.get(street),
         )
         if "_bot_tool_event" not in game_state:
             game_state["_bot_tool_event"] = {

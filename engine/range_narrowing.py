@@ -66,6 +66,10 @@ class NarrowingConfig:
     # of their kept range from the weakest hands (the share that makes a
     # bluff-catcher indifferent against a balanced player). 0 = value only.
     river_bluff_scale: float = 0.0
+    # Read each street on its own (see street_profile): the sample on one
+    # street worth as much as the player's all-street rate. 0: all streets
+    # pooled.
+    street_prior: float = 0.0
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | bool | None) -> "NarrowingConfig | None":
@@ -92,6 +96,35 @@ def _blend(observed: float, samples: float, prior: float, prior_samples: float) 
     return (observed * samples + prior * prior_samples) / (samples + prior_samples)
 
 
+STREET_RATES = (("bet_rate", "unbet_decisions"), ("continue_vs_bet", "faced_bets"), ("raise_vs_bet", "faced_bets"))
+
+
+def street_profile(
+    profile: Mapping[str, Any] | None, street: str, street_prior: float
+) -> Mapping[str, Any] | None:
+    """``profile`` (a ``postflop_snapshot``) with each rate moved toward the
+    player's rate on ``street``, weighted by the street's sample against
+    ``street_prior``. The counts stay the all-street ones: how far the rate
+    is trusted over the typical player still depends on the whole sample.
+    The profile is returned unchanged without street data or with
+    street_prior 0."""
+
+    if not isinstance(profile, Mapping) or street_prior <= 0:
+        return profile
+    row = (profile.get("by_street") or {}).get(street)
+    if not isinstance(row, Mapping):
+        return profile
+    adjusted = dict(profile)
+    for rate_key, count_key in STREET_RATES:
+        overall = float(profile.get(rate_key, 0.0) or 0.0)
+        if not (profile.get(count_key) or 0):
+            continue  # no sample at all: the typical player applies anyway
+        adjusted[rate_key] = _blend(
+            float(row.get(rate_key, 0.0) or 0.0), row.get(count_key, 0) or 0, overall, street_prior
+        )
+    return adjusted
+
+
 def action_keep(
     event: Mapping[str, Any],
     config: NarrowingConfig,
@@ -105,6 +138,7 @@ def action_keep(
 
     action = str(event.get("action") or "")
     call_amount = int(event.get("call_amount", 0) or 0)
+    profile = street_profile(profile, str(event.get("street") or ""), config.street_prior)
     adaptive = config.adaptive and isinstance(profile, Mapping)
     prior_n = config.prior_decisions
     if action == "call" and call_amount > 0:

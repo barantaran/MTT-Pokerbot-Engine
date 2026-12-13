@@ -66,6 +66,9 @@ class BettingConfig:
     # bet into instead, and past half the distance the bot also bets from the
     # texture's sizes plus the plain ones. 0: the full bonus against everyone.
     cbet_bonus_fade: float = 0.0
+    # Opponents' continue rates read per street (range_narrowing.street_profile):
+    # the sample on one street worth as much as the all-street rate. 0: pooled.
+    street_prior: float = 0.0
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | bool | None) -> "BettingConfig | None":
@@ -190,6 +193,7 @@ def choose_bet(
     leading: bool = False,
     rng: Optional[random.Random] = None,
     cbet_texture: Optional[str] = None,
+    street: Optional[str] = None,
 ) -> BetChoice:
     """Best of checking and each bet size.
 
@@ -199,12 +203,17 @@ def choose_bet(
     act behind (see ``aggressor_behind``). ``rng`` draws among near-best
     options when ``config.mix_band_pot`` > 0. ``cbet_texture``: the flop's
     texture when hero is the preflop raiser c-betting the flop (uses
-    ``config.flop_cbet``).
+    ``config.flop_cbet``). ``street``: "flop", "turn" or "river", to read
+    opponents' rates on this street (``config.street_prior``).
     """
 
     names = sorted(current_keeps)
     if pot <= 0 or not names:
         return BetChoice(0.0, 0, 0.0, 0.0)
+    if street and config.street_prior > 0:
+        from engine.range_narrowing import street_profile
+
+        profiles = {name: street_profile(profiles.get(name), street, config.street_prior) for name in names}
     now = tuple(current_keeps[name] for name in names)
     equity_now = equity(now)
     sizes = config.sizes
