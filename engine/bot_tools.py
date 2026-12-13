@@ -1224,6 +1224,11 @@ class FacingOpenDefendTool:
         behind_fold_rate: float = 0.90,
         min_raise_ev_bb: float = 1.0,
         four_bet_share: float = 0.15,
+        suited_realization: float = 0.0,
+        pair_realization: float = 0.0,
+        connector_realization: float = 0.0,
+        raise_over_call_bb: float = 0.0,
+        suited_bluffs_only: bool = False,
     ):
         self.priority = int(priority)
         self.enabled = bool(enabled)
@@ -1241,6 +1246,15 @@ class FacingOpenDefendTool:
         # Share of the opener's continues that 4-bet all in: the hero then
         # calls with equity against that top slice or loses the re-raise.
         self.four_bet_share = max(0.0, min(1.0, float(four_bet_share)))
+        # Playability: added to the realised share of equity (see
+        # playability_bonus). A 3-bet must beat calling by raise_over_call_bb,
+        # and with suited_bluffs_only a 3-bet that loses when called (a
+        # bluff) is made only with a suited hand.
+        self.playability = dict(
+            suited=float(suited_realization), pair=float(pair_realization), connector=float(connector_realization)
+        )
+        self.raise_over_call_bb = max(0.0, float(raise_over_call_bb))
+        self.suited_bluffs_only = bool(suited_bluffs_only)
         self.value_equity = float(value_equity)
         self.realization_in_position = float(realization_in_position)
         self.realization_out_of_position = float(realization_out_of_position)
@@ -1280,6 +1294,7 @@ class FacingOpenDefendTool:
         in_position = context.position not in {"SB", "BB"} or (context.position == "BB" and seat == 1)
         realization = self.realization_in_position if in_position else self.realization_out_of_position
         realization = max(0.4, realization - self.realization_slope * max(0.0, 0.5 - equity))
+        realization += playability_bonus(hand, **self.playability)
         players_behind = max(0, context.active_players - 2) if context.position != "BB" else 0
         pressure = context.payout_pressure * self.pressure_weight
         call_needs = (
@@ -1393,6 +1408,7 @@ class FacingOpenDefendTool:
                     (self.realization_in_position if in_position else self.realization_out_of_position)
                     - self.realization_slope * max(0.0, 0.5 - continue_equity),
                 )
+                continue_realization += playability_bonus(hand, **self.playability)
                 flat_ev = continue_realization * continue_equity * called_pot - invested
                 stack = float(context.stack_size)
                 behind_both = min(stack, opener_left + open_to)
@@ -1407,7 +1423,13 @@ class FacingOpenDefendTool:
             "call_ev_bb": round(call_ev / big_blind, 2),
             "raise_ev_bb": None if raise_ev is None else round(raise_ev / big_blind, 2),
         }
-        if raise_ev is not None and raise_ev >= self.min_raise_ev_bb * big_blind and raise_ev > call_ev:
+        bluff_ok = not self.suited_bluffs_only or hand.endswith("s") or raise_ev is None or (raise_ev - all_fold * pot) >= 0
+        if (
+            raise_ev is not None
+            and raise_ev >= self.min_raise_ev_bb * big_blind
+            and raise_ev > call_ev + self.raise_over_call_bb * big_blind
+            and bluff_ok
+        ):
             return "raise", raise_by, detail
         if call_ev > 0 or (context.call_amount >= context.stack_size and equity >= call_needs):
             return "call", 0, detail
@@ -1602,10 +1624,16 @@ class FacingReraiseTool:
         stats_weight: float = 1.0,
         sample_quality_min: float = 0.35,
         value_only_three_bet_rate: float = 0.03,
+        suited_realization: float = 0.0,
+        pair_realization: float = 0.0,
+        connector_realization: float = 0.0,
     ):
         self.priority = int(priority)
         self.enabled = bool(enabled)
         self.value_only_three_bet_rate = max(0.0, float(value_only_three_bet_rate))
+        self.playability = dict(
+            suited=float(suited_realization), pair=float(pair_realization), connector=float(connector_realization)
+        )
         self.three_bet_width = float(three_bet_width)
         self.four_bet_width = float(four_bet_width)
         self.five_bet_width = float(five_bet_width)
@@ -1705,6 +1733,7 @@ class FacingReraiseTool:
         )
         realization = self.realization_in_position if in_position else self.realization_out_of_position
         realization = max(0.4, realization - self.realization_slope * max(0.0, 0.5 - equity))
+        realization += playability_bonus(hand, **self.playability)
         players_behind = max(0, context.active_players - 2)
         pressure = context.payout_pressure * self.pressure_weight
         pot_odds = context.call_amount / float(context.pot_size + context.call_amount)
@@ -1798,6 +1827,28 @@ def _table_call_share(game_state: Mapping[str, Any], sample_quality_min: float) 
     # A table of raisers calls with about a quarter of its hands, one of
     # callers with 60% and more.
     return max(0.0, min(1.0, (calls / vpip - 0.25) / 0.35)) * quality
+
+
+_RANKS = "23456789TJQKA"
+
+
+def playability_bonus(hand: str, *, suited: float, pair: float, connector: float) -> float:
+    """Extra equity realisation for a hand that plays well after the flop:
+    suited hands (flushes), pocket pairs (sets) and connected hands
+    (straights; a one-gap counts half). ``hand`` is a key like 'JTs'."""
+
+    if not hand or len(hand) < 2:
+        return 0.0
+    high, low = _RANKS.find(hand[0]), _RANKS.find(hand[1])
+    if high == low:
+        return pair
+    bonus = suited if hand.endswith("s") else 0.0
+    gap = abs(high - low)
+    if gap == 1 or (high == 12 and low == 0):
+        bonus += connector
+    elif gap == 2:
+        bonus += connector * 0.5
+    return bonus
 
 
 def _hand_key(raw_cards: Any) -> str | None:

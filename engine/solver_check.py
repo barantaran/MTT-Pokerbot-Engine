@@ -552,7 +552,7 @@ def main(argv: List[str] | None = None) -> None:
                         help="GTOpen Preflop Lab save to load when the server has no preflop game built")
     parser.add_argument("--max-hands", type=int, default=0, help="score at most this many hands")
     parser.add_argument("--max-flops", type=int, default=0, help="solve at most this many flops (0 = none)")
-    parser.add_argument("--target", type=float, default=0.5, help="flop accuracy, % of the pot")
+    parser.add_argument("--target", type=float, default=0.5, help="flop accuracy, %% of the pot")
     parser.add_argument("--iterations", type=int, default=400)
     parser.add_argument("--out", help="write the full result as JSON here")
     parser.add_argument("--reuse", action="store_true",
