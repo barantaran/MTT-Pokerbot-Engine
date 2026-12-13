@@ -8,7 +8,10 @@ hero's hand.
 
 For review after the session only: it reads a finished recording.
 
-Postflop spots are listed but not solved yet.
+Postflop, a heads-up hand is rebuilt from the hero's chain of spots in it
+(bets on the table and pot growth between streets) and solved from the flop in
+GTOpen; the solver's mix for the hero's hand is read at each spot. Multiway
+pots and lines that cannot be rebuilt are listed, not solved.
 """
 
 from __future__ import annotations
@@ -17,12 +20,18 @@ import argparse
 import json
 from typing import Any, Dict, List, Mapping, Optional
 
+from pathlib import Path
+
 from engine.solver_check import (
     LAB_POSITIONS,
+    POSTFLOP_ORDER,
     RARE_STEP,
     Server,
     class_index,
     class_name,
+    fit_spot,
+    flop_job,
+    run_flops,
     walk_preflop,
 )
 
@@ -173,7 +182,15 @@ def format_row(row: Mapping[str, Any]) -> str:
     review = row["review"]
     if row["street"] != "preflop":
         board = "".join(spot.get("board") or [])
-        return f"{head} {row['street']:<5} {board:<11} pot {spot.get('pot_bb')}  call {spot.get('call_amount_bb')}  -> postflop: not solved yet"
+        where = f"{head} {row['street']:<5} {board:<11} pot {spot.get('pot_bb')} call {spot.get('call_amount_bb')}"
+        if review["status"] != "ok":
+            return f"{where}  {review.get('why', review['status'])}"
+        mix = "  ".join(f"{a['label']} {a['freq']:.0%} ({a['ev_bb']:+.2f})" if a["ev_bb"] is not None else f"{a['label']} {a['freq']:.0%}"
+                        for a in review["actions"] if a["freq"] >= 0.01)
+        taken = review.get("taken")
+        did = f"  you: {taken['a']}{'' if taken['a'] in ('check', 'call', 'fold') else ' ' + format(taken['to'], 'g')}" if taken else ""
+        note = f"  ~approx: {review['approx']}" if review.get("approx") else ""
+        return f"{where}  -> {review['recommend']}{' (mixed)' if review['mixed'] else ''}  |  {mix}{did}{note}"
     if review["status"] != "ok":
         return f"{head} pre   {review['why']}"
     mix = "  ".join(f"{a['label']} {a['freq']:.0%} ({a['ev_bb']:+.2f})" if a["ev_bb"] is not None else f"{a['label']} {a['freq']:.0%}"
@@ -185,11 +202,298 @@ def format_row(row: Mapping[str, Any]) -> str:
 STREETS = {0: "preflop", 3: "flop", 4: "turn", 5: "river"}
 
 
+
+# ------------------------------------------------------------- postflop --
+
+TOL = 0.2  # bb: amounts read off the table, rounded by the client
+HAND_GAP_S = 240
+
+
+def _street(spot: Mapping[str, Any]) -> str:
+    return STREETS.get(spot.get("board_card_count") or 0, "?")
+
+
+def group_hands(rows: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
+    """Rows of one hand: same hole cards, board growing, close in time.
+
+    Two tables shown in turn interleave their rows; hole cards tell them apart.
+    """
+
+    hands: List[List[Dict[str, Any]]] = []
+    open_by_cards: Dict[str, List[Dict[str, Any]]] = {}
+    for row in rows:
+        spot = row["spot_state"]
+        key = "".join(sorted(spot["hero"].get("hole_cards") or []))
+        board = spot.get("board") or []
+        last = open_by_cards.get(key)
+        if last and key:
+            prev = last[-1]
+            prev_board = prev["spot_state"].get("board") or []
+            if (row["t_start"] - prev["t_start"] <= HAND_GAP_S and board[: len(prev_board)] == prev_board
+                    and prev["spot_state"]["hero"].get("position") == spot["hero"].get("position")):
+                last.append(row)
+                continue
+        chain = [row]
+        hands.append(chain)
+        if key:
+            open_by_cards[key] = chain
+    return hands
+
+
+def _bets(spot: Mapping[str, Any], villain: str) -> tuple:
+    hero_bet = float(spot["hero"].get("current_bet_bb") or 0.0)
+    vil = next((p for p in spot.get("players") or [] if p.get("position") == villain), {})
+    vil_bet = float(vil.get("current_bet_bb") or 0.0)
+    return hero_bet, vil_bet
+
+
+def _street_start(spot: Mapping[str, Any], villain: str) -> Optional[float]:
+    if spot.get("pot_bb") is None:
+        return None
+    hero_bet, vil_bet = _bets(spot, villain)
+    return float(spot["pot_bb"]) - hero_bet - vil_bet
+
+
+def _finish_preflop(steps, spot, hero, villain, flop_pot) -> Optional[List[Dict[str, Any]]]:
+    """The preflop steps up to the flop: the hero's action at its last preflop
+    spot (found from the flop pot), then the villain's answer, the rest fold."""
+
+    contrib = {pos: 0.0 for pos in LAB_POSITIONS}
+    contrib["SB"], contrib["BB"] = 0.5, 1.0
+    acted, out = set(), set()
+    for step in steps:
+        contrib[step["p"]] = max(contrib[step["p"]], step["to"])
+        acted.add(step["p"])
+        if step["a"] == "fold":
+            out.add(step["p"])
+    high = max(contrib.values())
+    dead = sum(v for pos, v in contrib.items() if pos not in (hero, villain))
+    each = (flop_pot - dead) / 2
+    steps = list(steps)
+    if abs(each - high) <= TOL:
+        steps.append({"p": hero, "a": "check" if contrib[hero] >= high else "call", "to": high})
+        each = high
+    elif each > high + TOL:
+        steps.append({"p": hero, "a": "raise", "to": round(each * 2) / 2})
+        each = steps[-1]["to"]
+    else:
+        return None
+    contrib[hero] = each
+    acted.add(hero)
+    start = LAB_POSITIONS.index(hero)
+    for offset in range(1, len(LAB_POSITIONS)):
+        pos = LAB_POSITIONS[(start + offset) % len(LAB_POSITIONS)]
+        if pos in out or (pos in acted and contrib[pos] >= each - 1e-6):
+            continue
+        if pos == villain:
+            steps.append({"p": pos, "a": "call" if contrib[pos] < each else "check", "to": each})
+        else:
+            steps.append({"p": pos, "a": "fold", "to": contrib[pos]})
+    return steps
+
+
+def _to_spot(state, target, hero_first) -> Optional[List[tuple]]:
+    """Actions that take a street from ``state`` (hero bet, villain bet, who
+    acts) to ``target`` (hero bet, villain bet) with the hero to act."""
+
+    hb, vb, turn = state
+    h, v = target
+    out = []
+    for _ in range(4):
+        if turn == "hero" and abs(hb - h) <= TOL and abs(vb - v) <= TOL and (out or not hero_first or state[2] == "hero"):
+            return out
+        if turn == "hero":
+            if h > hb + TOL:
+                out.append(("hero", "bet" if vb <= TOL else "raise", h))
+                hb = h
+            elif abs(hb - vb) <= TOL:
+                out.append(("hero", "check", hb))
+            else:
+                return None
+            turn = "villain"
+        else:
+            if v > vb + TOL:
+                out.append(("villain", "bet" if hb <= TOL else "raise", v))
+                vb = v
+            elif abs(hb - vb) <= TOL:
+                out.append(("villain", "check", vb))
+            else:
+                return None
+            turn = "hero"
+    return None
+
+
+def build_postflop_hand(chain: List[Dict[str, Any]]) -> Dict[str, Any]:
+    pre_rows = [r for r in chain if _street(r["spot_state"]) == "preflop"]
+    post_rows = [r for r in chain if _street(r["spot_state"]) not in ("preflop", "?")]
+    first = post_rows[0]["spot_state"]
+    hero = first["hero"]["position"]
+    cards = first["hero"].get("hole_cards") or []
+    if len(cards) != 2:
+        return {"skip": "hole cards not read"}
+    live = [p for p in first.get("players") or [] if p.get("position") not in (None, hero) and p.get("status") in LIVE]
+    if len(live) != 1:
+        return {"skip": f"{len(live) + 1} players at the flop (solver check is heads-up only)"}
+    villain = live[0]["position"]
+    if not pre_rows:
+        return {"skip": "the hero's preflop spot was not seen"}
+    pre_spot = pre_rows[-1]["spot_state"]
+    steps = preflop_steps(pre_spot)
+    if steps is None or limps(steps):
+        return {"skip": "preflop line not rebuilt" if steps is None else "limped pot (no limps in the solution)"}
+    flop_pot = _street_start(first, villain)
+    steps = _finish_preflop(steps, pre_spot, hero, villain, flop_pot) if flop_pot else None
+    if steps is None:
+        return {"skip": "preflop pot does not fit one line"}
+    hero_first = POSTFLOP_ORDER.index(hero) < POSTFLOP_ORDER.index(villain)
+    names = {"hero": hero, "villain": villain}
+    streets: Dict[str, List[Dict[str, Any]]] = {"preflop": steps, "flop": [], "turn": [], "river": []}
+    taken: List[Optional[Dict[str, Any]]] = []  # the hero's action at each postflop decision
+    slots: List[int] = []  # each postflop row's decision
+    by_street: Dict[str, List[Dict[str, Any]]] = {}
+    for row in post_rows:
+        by_street.setdefault(_street(row["spot_state"]), []).append(row)
+    order = [st for st in ("flop", "turn", "river") if st in by_street]
+    if order != ["flop", "turn", "river"][: len(order)]:
+        return {"skip": "a street of the hand was not seen"}
+    for k, street in enumerate(order):
+        rows = by_street[street]
+        state = (0.0, 0.0, "hero" if hero_first else "villain")
+        for row in rows:
+            spot = row["spot_state"]
+            target = _bets(spot, villain)
+            moves = _to_spot(state, target, hero_first)
+            if moves is None:
+                return {"skip": f"{street} bets do not fit one line"}
+            if not moves and row is not rows[0]:
+                slots.append(len(taken) - 1)  # the same decision read twice
+                continue
+            slots.append(len(taken))
+            if taken and taken[-1] is None and moves and moves[0][0] == "hero":
+                taken[-1] = {"a": moves[0][1], "to": moves[0][2]}
+            for who, act, to in moves:
+                streets[street].append({"p": names[who], "a": act, "to": to, "allin": False})
+            state = (target[0], target[1], "hero")
+            taken.append(None)
+        if k + 1 < len(order):
+            nxt = _street_start(by_street[order[k + 1]][0]["spot_state"], villain)
+            start = _street_start(rows[0]["spot_state"], villain)
+            if nxt is None or start is None:
+                return {"skip": "pot not read"}
+            each = (nxt - start) / 2
+            hb, vb, _ = state
+            if abs(each - vb) <= TOL and vb > hb + TOL:
+                tail = [("hero", "call", vb)]
+            elif each <= TOL and abs(hb - vb) <= TOL:
+                tail = [("hero", "check", 0.0)] + ([("villain", "check", 0.0)] if hero_first else [])
+            elif each > vb + TOL:
+                tail = [("hero", "bet" if vb <= TOL else "raise", each), ("villain", "call", each)]
+            else:
+                return {"skip": f"{street} pot growth does not fit one line"}
+            taken[-1] = {"a": tail[0][1], "to": tail[0][2]}
+            for who, act, to in tail:
+                streets[street].append({"p": names[who], "a": act, "to": to, "allin": False})
+    last = post_rows[-1]["spot_state"]
+    placeholder = "check" if not last.get("call_amount_bb") else "call"
+    to = _bets(last, villain)[1] if placeholder == "call" else _bets(last, villain)[0]
+    streets[order[-1]].append({"p": hero, "a": placeholder, "to": to, "allin": False})
+    seats = [{"name": pos, "position": pos} for pos in ("BTN", "SB", "BB", "UTG", "HJ", "CO")]
+
+    def start_stack(pos):
+        player = next((p for p in pre_spot.get("players") or [] if p.get("position") == pos), {})
+        stack = player.get("stack_bb") if pos != hero else pre_spot["hero"].get("stack_bb")
+        return (float(stack) + float(player.get("current_bet_bb") or 0.0)) if stack else 100.0
+
+    return {
+        "hand": {
+            "seats": seats,
+            "by_name": {seat["name"]: seat for seat in seats},
+            "stack": {seat["name"]: start_stack(seat["name"]) for seat in seats},
+            "cards": {hero: cards},
+            "board": list(last.get("board") or []),
+            "streets": streets,
+            "id": f"t{int(chain[0]['t_start'])}",
+            "table": "video",
+        },
+        "hero": hero,
+        "rows": [r for r in post_rows if _street(r["spot_state"]) in order],
+        "slots": slots,
+        "taken": taken,
+    }
+
+
+def review_postflop(server: Server, hands: List[List[Dict[str, Any]]], gtopen: Path, name: str,
+                    target: float, iterations: int) -> None:
+    """Fill ``row["review"]`` for every postflop row of ``hands``."""
+
+    jobs = []
+    for chain in hands:
+        post_rows = [r for r in chain if _street(r["spot_state"]) not in ("preflop", "?")]
+        if not post_rows:
+            continue
+        built = build_postflop_hand(chain)
+        if "skip" in built:
+            for row in post_rows:
+                row["review"] = {"status": "skipped", "why": built["skip"]}
+            continue
+        hand = built["hand"]
+        pre = walk_preflop(server, hand, scored=set())
+        why = None
+        if pre["cut"]:
+            why = f"solution has no such preflop line ({pre['cut']['why']})"
+        elif not pre["end"] or not pre["end"].get("exportable"):
+            why = "preflop solution does not reach this flop"
+        job = None
+        if not why:
+            job = flop_job(hand, pre, server.export(pre["path"]), built["hero"])
+            if "skip" in job:
+                why = job["skip"]
+            elif fit_spot(server, job) is None:
+                why = "tree too big for the card"
+        if why:
+            for row in post_rows:
+                row["review"] = {"status": "skipped", "why": why}
+            continue
+        job["_meta"]["built"] = built
+        jobs.append(job)
+    if not jobs:
+        return
+    print(f"solving {len(jobs)} heads-up flops in GTOpen ...", flush=True)
+    results = run_flops(server, gtopen, name, jobs, target=target, iterations=iterations)
+    for job in jobs:
+        built = job["_meta"]["built"]
+        result = results.get(job["id"]) or {}
+        decisions = result.get("decisions") or []
+        for row, index in zip(built["rows"], built["slots"]):
+            if result.get("error") or index >= len(decisions):
+                row["review"] = {"status": "skipped", "why": result.get("error") or "solve stopped before this spot"}
+                continue
+            decision = decisions[index]
+            actions = [{"label": a["label"], "kind": a["kind"], "to": a.get("amount"),
+                        "freq": decision["mine"][i], "ev_bb": decision["evs"][i] if decision.get("evs") else None}
+                       for i, a in enumerate(decision["actions"])]
+            best = max(actions, key=lambda a: a["freq"])
+            row["review"] = {
+                "status": "ok",
+                "actions": actions,
+                "recommend": best["label"],
+                "mixed": sum(1 for a in actions if a["freq"] >= 0.1) > 1,
+                "taken": built["taken"][index],
+                "approx": "hand outside the solved range" if job["_meta"].get("added") else None,
+                "fitted": job["_meta"].get("fitted") or None,
+            }
+
+
 def main(argv: List[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("decisions", help="*.decisions.jsonl from recognition.tools.video_spots")
     parser.add_argument("--server", default="http://127.0.0.1:3737")
+    parser.add_argument("--gtopen", default=str(Path.home() / "poker-ai" / "GTOpen"))
     parser.add_argument("--preflop-save", default="bot_sizes_6max_100bb")
+    parser.add_argument("--name", default="spot_review", help="GTOpen hands session for the postflop solves")
+    parser.add_argument("--no-postflop", action="store_true", help="answer preflop spots only")
+    parser.add_argument("--target", type=float, default=0.5, help="flop accuracy, % of the pot")
+    parser.add_argument("--iterations", type=int, default=400)
     parser.add_argument("--out", help="write the reviews as JSONL here")
     args = parser.parse_args(argv)
 
@@ -205,21 +509,27 @@ def main(argv: List[str] | None = None) -> None:
     with open(args.decisions, encoding="utf-8") as handle:
         for line in handle:
             row = json.loads(line)
-            spot = row["spot_state"]
-            row["street"] = STREETS.get(spot.get("board_card_count") or 0, "?")
-            row["review"] = review_preflop(server, spot) if row["street"] == "preflop" else {"status": "pending"}
+            row["street"] = _street(row["spot_state"])
+            row["review"] = (review_preflop(server, row["spot_state"]) if row["street"] == "preflop"
+                             else {"status": "pending", "why": "postflop not solved (--no-postflop)"})
             rows.append(row)
-            print(format_row(row))
+    if not args.no_postflop:
+        review_postflop(server, group_hands(rows), Path(args.gtopen), args.name, args.target, args.iterations)
+    for row in rows:
+        print(format_row(row))
     pre = [r for r in rows if r["street"] == "preflop"]
-    ok = [r for r in pre if r["review"]["status"] == "ok"]
-    approx = [r for r in ok if r["review"].get("approx")]
-    print(f"\n{len(rows)} hero decisions: {len(pre)} preflop ({len(ok)} answered by the solution, {len(approx)} of them approximate), "
-          f"{len(rows) - len(pre)} postflop (not solved yet)")
+    post = [r for r in rows if r["street"] != "preflop"]
+    ok_pre = [r for r in pre if r["review"]["status"] == "ok"]
+    ok_post = [r for r in post if r["review"]["status"] == "ok"]
+    approx = [r for r in ok_pre if r["review"].get("approx")]
+    print(f"\n{len(rows)} hero decisions: {len(pre)} preflop ({len(ok_pre)} answered, {len(approx)} approximate), "
+          f"{len(post)} postflop ({len(ok_post)} solved)")
     if args.out:
         with open(args.out, "w", encoding="utf-8") as handle:
             for row in rows:
                 handle.write(json.dumps({"t": row["t_start"], "street": row["street"],
-                                         "hero": row["spot_state"]["hero"], "review": row["review"]}) + "\n")
+                                         "hero": row["spot_state"]["hero"], "board": row["spot_state"].get("board"),
+                                         "review": row["review"]}) + "\n")
 
 
 if __name__ == "__main__":
