@@ -69,6 +69,12 @@ class BettingConfig:
     # Opponents' continue rates read per street (range_narrowing.street_profile):
     # the sample on one street worth as much as the all-street rate. 0: pooled.
     street_prior: float = 0.0
+    # Continue rates of player types besides the typical one, each with prior
+    # weight type_weight (range_narrowing.type_blend): the bot treats a
+    # player as a station or a folder once the counts say so. Empty: the
+    # typical player only.
+    continue_types: Tuple[float, ...] = ()
+    type_weight: float = 0.0
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | bool | None) -> "BettingConfig | None":
@@ -86,6 +92,10 @@ class BettingConfig:
             values["sizes"] = tuple(float(size) for size in values["sizes"])
             if not values["sizes"] or min(values["sizes"]) <= 0:
                 raise ValueError("postflop_betting.sizes must be positive pot fractions")
+        if "continue_types" in values:
+            values["continue_types"] = tuple(float(rate) for rate in values["continue_types"])
+            if float(values.get("type_weight", 0.0)) * (len(values["continue_types"]) + 1) >= 1:
+                raise ValueError("postflop_betting.type_weight leaves no weight for the typical player")
         if "flop_cbet" in values:
             from engine.board_texture import TEXTURES
 
@@ -118,7 +128,9 @@ def continue_share(profile: Mapping[str, Any] | None, size: float, config: Betti
         observed = float(profile.get("continue_vs_bet", config.typical_continue) or 0.0)
         samples = max(0.0, float(profile.get("faced_bets", 0) or 0))
     prior = config.prior_decisions
-    blended = (observed * samples + config.typical_continue * prior) / (samples + prior)
+    from engine.range_narrowing import type_blend
+
+    blended = type_blend(observed, samples, config.typical_continue, prior, config.continue_types, config.type_weight)
     price = size / (1.0 + size)
     reference_price = config.reference_size / (1.0 + config.reference_size)
     folds = (1.0 - blended) * price / reference_price

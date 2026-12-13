@@ -275,3 +275,33 @@ def test_street_profile_blends_street_rate_with_overall():
     assert abs(river["continue_vs_bet"] - 0.45) < 1e-9
     assert river["faced_bets"] == 100
     assert street_profile(profile, "flop", 20.0) == profile
+
+
+def test_type_blend_without_types_is_the_plain_blend():
+    from engine.range_narrowing import type_blend
+
+    assert abs(type_blend(1.0, 10, 0.58, 40) - (10 + 0.58 * 40) / 50) < 1e-12
+    assert type_blend(0.5, 0, 0.58, 40, (0.3, 0.95), 0.02) == 0.58
+
+
+def test_type_blend_spots_a_station_quickly_but_not_a_lucky_regular():
+    from engine.range_narrowing import type_blend
+
+    types, weight = (0.30, 0.95), 0.02
+    assert type_blend(1.0, 15, 0.58, 40, types, weight) > 0.9  # 15 calls in a row
+    assert type_blend(1.0, 3, 0.58, 40, types, weight) < 0.66  # 3 in a row: still typical
+    typical = type_blend(0.7, 20, 0.58, 40)
+    assert abs(type_blend(0.7, 20, 0.58, 40, types, weight) - typical) < 0.01
+    assert type_blend(0.25, 40, 0.58, 40, types, weight) < 0.3  # a folder
+
+
+def test_types_reach_continue_share_and_reject_bad_weights():
+    import pytest
+    from engine.postflop_ev import BettingConfig, continue_share
+
+    station = {"continue_vs_bet": 1.0, "faced_bets": 15}
+    plain = BettingConfig()
+    typed = BettingConfig.from_mapping({"continue_types": [0.3, 0.95], "type_weight": 0.02})
+    assert continue_share(station, 0.66, typed) > continue_share(station, 0.66, plain) + 0.2
+    with pytest.raises(ValueError):
+        BettingConfig.from_mapping({"continue_types": [0.3, 0.95], "type_weight": 0.4})

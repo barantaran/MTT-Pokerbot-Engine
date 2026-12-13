@@ -19,7 +19,8 @@ cards.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, Mapping
+import math
+from typing import Any, Dict, Iterable, Mapping, Sequence, Tuple
 
 POSTFLOP_STREETS = ("flop", "turn", "river")
 
@@ -70,6 +71,12 @@ class NarrowingConfig:
     # street worth as much as the player's all-street rate. 0: all streets
     # pooled.
     street_prior: float = 0.0
+    # Player types besides the typical one (see type_blend): continue rates
+    # vs bets and bet rates of stations, nits and maniacs, each with prior
+    # weight type_weight. Empty: the typical player only.
+    continue_types: Tuple[float, ...] = ()
+    bet_types: Tuple[float, ...] = ()
+    type_weight: float = 0.0
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | bool | None) -> "NarrowingConfig | None":
@@ -83,7 +90,12 @@ class NarrowingConfig:
         unknown = set(values) - set(cls.__dataclass_fields__)
         if unknown:
             raise ValueError(f"unknown postflop_narrowing keys: {sorted(unknown)}")
+        for key in ("continue_types", "bet_types"):
+            if key in values:
+                values[key] = tuple(float(rate) for rate in values[key])
         config = cls(**values)
+        if config.type_weight * (len(config.continue_types) + 1) >= 1 or config.type_weight * (len(config.bet_types) + 1) >= 1:
+            raise ValueError("postflop_narrowing.type_weight leaves no weight for the typical player")
         if config.apply_when not in ("always", "facing_bet"):
             raise ValueError("postflop_narrowing.apply_when must be 'always' or 'facing_bet'")
         if config.multiway not in ("each", "min", "mean"):
@@ -94,6 +106,46 @@ class NarrowingConfig:
 def _blend(observed: float, samples: float, prior: float, prior_samples: float) -> float:
     samples = max(0.0, float(samples))
     return (observed * samples + prior * prior_samples) / (samples + prior_samples)
+
+
+def type_blend(
+    observed: float,
+    samples: float,
+    prior: float,
+    prior_samples: float,
+    types: Sequence[float] = (),
+    type_weight: float = 0.0,
+) -> float:
+    """``_blend`` against a mixture of player types instead of one typical
+    player.
+
+    The typical rate ``prior`` gets weight 1 - type_weight * len(types), each
+    rate in ``types`` (a station who continues 95%, a nit who folds most of
+    the time) type_weight. Each type's weight is updated by how likely the
+    observed counts are under it (binomial), and the estimate is the
+    posterior-weighted average of ``_blend`` toward each type. A few hands
+    move little, as before; a run no typical player produces (15 calls in a
+    row) moves the estimate to the type that explains it, long before
+    prior_samples hands. Without types this is ``_blend``.
+    """
+
+    samples = max(0.0, float(samples))
+    if not types or type_weight <= 0 or samples <= 0:
+        return _blend(observed, samples, prior, prior_samples)
+    hits = observed * samples
+    candidates = [(max(1e-9, 1.0 - type_weight * len(types)), prior)]
+    candidates += [(type_weight, float(rate)) for rate in types]
+    logs = []
+    for weight, rate in candidates:
+        rate = min(0.99, max(0.01, rate))
+        logs.append(math.log(weight) + hits * math.log(rate) + (samples - hits) * math.log(1.0 - rate))
+    top = max(logs)
+    posts = [math.exp(value - top) for value in logs]
+    total = sum(posts)
+    return sum(
+        post / total * _blend(observed, samples, rate, prior_samples)
+        for post, (_, rate) in zip(posts, candidates)
+    )
 
 
 STREET_RATES = (("bet_rate", "unbet_decisions"), ("continue_vs_bet", "faced_bets"), ("raise_vs_bet", "faced_bets"))
@@ -144,11 +196,13 @@ def action_keep(
     if action == "call" and call_amount > 0:
         if not adaptive:
             return config.call_bet
-        continues = _blend(
+        continues = type_blend(
             float(profile.get("continue_vs_bet", 0.0) or 0.0),
             profile.get("faced_bets", 0) or 0,
             config.call_bet,
             prior_n,
+            config.continue_types,
+            config.type_weight,
         )
         return max(config.floor, min(1.0, continues))
     if action != "raise":
@@ -170,11 +224,13 @@ def action_keep(
         observed_key, samples_key, typical = "bet_rate", "unbet_decisions", config.typical_bet_rate
     if not adaptive:
         return base
-    rate = _blend(
+    rate = type_blend(
         float(profile.get(observed_key, 0.0) or 0.0),
         profile.get(samples_key, 0) or 0,
         typical,
         prior_n,
+        config.bet_types if observed_key == "bet_rate" else (),
+        config.type_weight,
     )
     return max(config.floor, min(1.0, base * rate / typical))
 
