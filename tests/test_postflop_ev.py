@@ -166,6 +166,18 @@ def test_river_call_margin_zero_calls_closer_to_the_price():
     assert priced._call_margin(**dict(kwargs, street=4)) == default._call_margin(**dict(kwargs, street=4))
 
 
+def test_turn_call_margin_replaces_the_turn_margin_only():
+    from players.tournament_equity_bot import ConfiguredTournamentEquityBot
+
+    default = ConfiguredTournamentEquityBot()
+    priced = ConfiguredTournamentEquityBot(turn_call_margin=-0.02)
+    kwargs = dict(street=4, active_players=2, stack_bb=50, game_state={}, spot_type="three_bet", position="BB")
+    assert default._call_margin(**kwargs) > 0.04
+    assert priced._call_margin(**kwargs) == -0.02
+    for street in (3, 5):
+        assert priced._call_margin(**dict(kwargs, street=street)) == default._call_margin(**dict(kwargs, street=street))
+
+
 def test_close_spots_are_estimated_again_with_more_runs(monkeypatch):
     import players.tournament_equity_bot as module
 

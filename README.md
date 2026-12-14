@@ -277,8 +277,8 @@ Expected result: the command reads the latest accepted Phase 28 training report,
 ## Play the cash bots yourself
 
 ```bash
-python -m engine.human_table                       # you + 5 x conf_cash_reg_v11, 6-max 100bb
-python -m engine.human_table --lineup conf_cash_reg_v11:3,tight_equity:1,aggressive_equity:1
+python -m engine.human_table                       # you + 5 x conf_cash_reg_v12, 6-max 100bb
+python -m engine.human_table --lineup conf_cash_reg_v12:3,tight_equity:1,aggressive_equity:1
 ```
 
 Open http://127.0.0.1:8765 in a browser. Keys: F fold, C check/call, R type a raise size (Enter to send), N next hand.

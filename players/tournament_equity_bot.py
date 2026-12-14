@@ -58,6 +58,7 @@ class TournamentEquityBot(Bot):
         postflop_narrowing=None,
         postflop_betting=None,
         river_call_margin=None,
+        turn_call_margin=None,
         close_spot_iterations=None,
         call_mix_band=None,
         committed_spr=None,
@@ -69,6 +70,11 @@ class TournamentEquityBot(Bot):
         # River calls need only the price: no later street to realize equity
         # on. None keeps the street/spot margin every existing bot uses.
         self.river_call_margin = None if river_call_margin is None else float(river_call_margin)
+        # The same for turn calls. The solver check of v11 (1000 flops) found
+        # most facing-bet losses were turn folds with equity at or a little
+        # under the price: the turn equity ignores what the call wins on the
+        # river. A negative margin calls slightly under the pot odds.
+        self.turn_call_margin = None if turn_call_margin is None else float(turn_call_margin)
         # Item 8: when a postflop call is within close_spot_band of its
         # threshold, estimate again with this many Monte Carlo runs (None: off).
         self.close_spot_iterations = None if close_spot_iterations is None else int(close_spot_iterations)
@@ -272,6 +278,8 @@ class TournamentEquityBot(Bot):
     def _call_margin(self, *, street, active_players, stack_bb, game_state, spot_type, position):
         if street == 5 and self.river_call_margin is not None:
             return self.river_call_margin
+        if street == 4 and self.turn_call_margin is not None:
+            return self.turn_call_margin
         base = {
             0: 0.025,
             3: 0.035,
@@ -766,6 +774,8 @@ class AdaptiveTournamentICMEquityBot(TournamentICMEquityBot):
     def _call_margin(self, *, street, active_players, stack_bb, game_state, spot_type, position):
         if street == 5 and self.river_call_margin is not None:
             return self.river_call_margin
+        if street == 4 and self.turn_call_margin is not None:
+            return self.turn_call_margin
         margin = super()._call_margin(
             street=street,
             active_players=active_players,
@@ -877,6 +887,7 @@ class ConfiguredTournamentEquityBot(TournamentEquityBot):
         postflop_narrowing=None,
         postflop_betting=None,
         river_call_margin=None,
+        turn_call_margin=None,
         close_spot_iterations=None,
         call_mix_band=None,
         committed_spr=None,
@@ -895,6 +906,7 @@ class ConfiguredTournamentEquityBot(TournamentEquityBot):
             postflop_narrowing=postflop_narrowing,
             postflop_betting=postflop_betting,
             river_call_margin=river_call_margin,
+            turn_call_margin=turn_call_margin,
             close_spot_iterations=close_spot_iterations,
             call_mix_band=call_mix_band,
             committed_spr=committed_spr,
