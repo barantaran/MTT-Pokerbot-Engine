@@ -273,3 +273,18 @@ Expected result: the command reads the latest accepted Phase 28 training report,
    - Hit the **Play ▶** button at the bottom!
    - You can increase the speed to 5x or 10x using the buttons in the corner.
    - You can see the tables coalescing dynamically. **Click on one of the round tables to zoom in** and see the actual cards being dealt, standard action bets being taken, and the side pots being grouped!
+
+## Play the cash bots yourself
+
+```bash
+python -m engine.human_table                       # you + 5 x conf_cash_reg_v11, 6-max 100bb
+python -m engine.human_table --lineup conf_cash_reg_v11:3,tight_equity:1,aggressive_equity:1
+```
+
+Open http://127.0.0.1:8765 in a browser. Keys: F fold, C check/call, R type a raise size (Enter to send), N next hand.
+The page shows only what a player at the table sees; the bots read you from your actions, as they read each other.
+Every hand goes to `runs/human/<time>/`: `hands.jsonl` (the ladder's hand-log format, so
+`python -m engine.solver_check --hands runs/human/<time> --population hero --name me` scores your play),
+`hands.txt` (PokerStars format, for a tracker or GTO Wizard) and `tags.jsonl` (your tags and notes;
+the page can download the tagged hands only). Pass `--out <folder>` to continue a session.
+Offline practice only.

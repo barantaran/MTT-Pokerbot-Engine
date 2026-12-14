@@ -125,6 +125,9 @@ class Table:
         Returns a tuple of (busted_players, events).
         """
         events = []
+        # The hand so far, for a viewer while the hand is still being played
+        # (engine/human_table.py). Read-only outside this method.
+        self.live_events = events
         if len(self.players) < 2:
             return [], events
         self.hand_id += 1
