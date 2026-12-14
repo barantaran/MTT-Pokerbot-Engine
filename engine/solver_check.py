@@ -421,7 +421,13 @@ def fit_spot(server: Server, job: Dict[str, Any], margin: float = 0.95) -> Optio
     meta = job["_meta"]
 
     def fits() -> bool:
-        info = server.call("POST", "/api/spot", spot)
+        try:
+            info = server.call("POST", "/api/spot", spot)
+        except RuntimeError as error:
+            # GTOpen refuses a tree over its memory cap outright (400 "tree too large").
+            if "tree too large" in str(error):
+                return False
+            raise
         meta["vram_mb"] = info.get("vram_mb")
         cap = info.get("gpu_cap_mb") or 0
         return not info.get("gpu_available") or info["vram_mb"] <= cap * margin
