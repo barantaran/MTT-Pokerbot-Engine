@@ -14,7 +14,7 @@
   #felt { position:absolute; inset:8% 6%; border-radius:50% / 46%; background:radial-gradient(ellipse at center,#2a6b51,var(--felt) 70%);
           border:14px solid var(--rail); box-shadow:0 0 0 2px #000 inset, 0 8px 30px #000a; }
   #center { position:absolute; left:50%; top:46%; transform:translate(-50%,-50%); text-align:center; }
-  #board { display:flex; gap:6px; justify-content:center; min-height:66px; }
+  #board { display:flex; gap:6px; justify-content:center; min-height:76px; }
   #pot { margin-top:8px; color:var(--gold); font-weight:600; }
   .seat { position:absolute; width:150px; transform:translate(-50%,-50%); text-align:center; }
   .box { background:#0f1916e6; border:1px solid #33463f; border-radius:10px; padding:6px 8px; }
@@ -23,15 +23,20 @@
   .seat.turn .box { box-shadow:0 0 0 2px var(--gold); }
   .name { font-weight:600; } .pos { color:var(--gold); font-size:12px; margin-left:4px; }
   .stack { color:var(--dim); }
-  .cards { display:flex; gap:4px; justify-content:center; min-height:52px; margin-bottom:4px; }
+  .cards { display:flex; gap:4px; justify-content:center; min-height:62px; margin-bottom:4px; }
   .bet { position:absolute; left:50%; transform:translateX(-50%); color:var(--gold); font-weight:600; white-space:nowrap; }
   .won { color:#7fe0a0; font-weight:700; }
-  .card { width:40px; height:54px; border-radius:5px; background:#f6f6f2; color:#111; display:flex; flex-direction:column;
-          align-items:center; justify-content:center; font-weight:700; font-size:18px; box-shadow:0 1px 3px #0008; }
-  #board .card { width:46px; height:64px; font-size:21px; }
-  .card .s { font-size:15px; line-height:1; }
-  .card.back { background:repeating-linear-gradient(45deg,#7a1f2b,#7a1f2b 4px,#8d2a37 4px,#8d2a37 8px); }
-  .h { color:#c8202f; } .d { color:#1f5fc8; } .c { color:#1d8a3c; } .sp { color:#111; }
+  .card { width:44px; height:60px; border-radius:6px; color:#fff; display:flex; flex-direction:column;
+          align-items:center; justify-content:center; font-weight:800; font-size:22px; line-height:1.05;
+          border:2px solid #ffffffd0; box-shadow:0 2px 4px #000a; text-shadow:0 1px 1px #0006; }
+  #board .card { width:54px; height:74px; font-size:27px; }
+  .card .s { font-size:20px; line-height:1; }
+  #board .card .s { font-size:24px; }
+  .card.back { border-color:#ffffff60; background:repeating-linear-gradient(45deg,#7a1f2b,#7a1f2b 4px,#8d2a37 4px,#8d2a37 8px); }
+  .card.sp { background:#2b2f36; } .card.h { background:#c8202f; } .card.d { background:#1d5fd0; } .card.c { background:#1a8a3a; }
+  .dealer { position:absolute; width:26px; height:26px; border-radius:50%; background:#f5f3ea; color:#111; font-weight:800;
+            font-size:14px; display:flex; align-items:center; justify-content:center; transform:translate(-50%,-50%);
+            border:2px solid #b9a66a; box-shadow:0 2px 4px #000a; }
   #controls { background:var(--panel); border:1px solid #24352f; border-radius:10px; padding:10px; display:flex; gap:10px; align-items:center; flex-wrap:wrap; min-height:62px; }
   button { background:#2a3d36; color:var(--ink); border:1px solid #3f5a50; border-radius:7px; padding:8px 14px; font:inherit; cursor:pointer; }
   button:hover { background:#34504a; } button:disabled { opacity:.4; cursor:default; }
@@ -100,6 +105,7 @@ const TAGS = ["review", "mistake", "good", "bluff-catch", "hero-call", "hero-fol
 const SUITS = {s:["♠","sp"], h:["♥","h"], d:["♦","d"], c:["♣","c"]};
 const SPOTS = [[50,90],[13,70],[13,26],[50,8],[87,26],[87,70]];   // seat 0 = you, then clockwise
 const BET_AT = [[50,70],[27,62],[27,36],[50,26],[73,36],[73,62]];
+const DEALER_AT = [[61,74],[23,72],[23,22],[61,20],[77,22],[77,72]];
 let S = null, lastHand = 0, liveNo = 0, autoTimer = null, selectedTags = new Set(), tagFor = 0;
 
 const $ = id => document.getElementById(id);
@@ -121,7 +127,7 @@ function render() {
     + (s.error ? `<div class="err">Error: ${s.error}</div>` : "");
   const h = S.hand, d = S.decision;
   const table = $("table");
-  table.querySelectorAll(".seat,.bet").forEach(e => e.remove());
+  table.querySelectorAll(".seat,.bet,.dealer").forEach(e => e.remove());
   if (!h) { $("status").textContent = "Dealing…"; return; }
   if (tagFor === h.no) $("handno").textContent = "#" + h.no;
   $("board").innerHTML = h.board.map(c => card(c)).join("");
@@ -135,6 +141,11 @@ function render() {
     el.innerHTML = `<div class="cards">${cards}</div><div class="box"><span class="name">${st.name}</span><span class="pos">${st.position}</span>`
       + `<div class="stack">${fmt(st.stack_bb)} bb${st.all_in ? " · all-in" : ""}</div>${won}</div>`;
     table.appendChild(el);
+    if (st.position === "BTN") {
+      const [dx, dy] = DEALER_AT[st.seat], btn = document.createElement("div");
+      btn.className = "dealer"; btn.style.left = dx + "%"; btn.style.top = dy + "%"; btn.textContent = "D";
+      table.appendChild(btn);
+    }
     if (st.bet_bb > 0 && !h.finished) {
       const [bx, by] = BET_AT[st.seat], b = document.createElement("div");
       b.className = "bet"; b.style.left = bx + "%"; b.style.top = by + "%"; b.textContent = fmt(st.bet_bb) + " bb";
