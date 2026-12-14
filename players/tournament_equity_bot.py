@@ -361,12 +361,15 @@ class TournamentEquityBot(Bot):
             cbet_texture=self._cbet_texture(game_state, hero, street),
             street={3: "flop", 4: "turn", 5: "river"}.get(street),
         )
+        event = {
+            "tool": "postflop_ev",
+            "choice": round(choice.size, 2),
+            "options": dict(choice.options),
+        }
         if "_bot_tool_event" not in game_state:
-            game_state["_bot_tool_event"] = {
-                "tool": "postflop_ev",
-                "choice": round(choice.size, 2),
-                "options": dict(choice.options),
-            }
+            game_state["_bot_tool_event"] = event
+        # Always in the list: the bet-or-check reason is what a hand review needs.
+        game_state.setdefault("_bot_tool_events", []).append(dict(event))
         if choice.amount > 0:
             return ("raise", choice.amount)
         return ("call", 0)
