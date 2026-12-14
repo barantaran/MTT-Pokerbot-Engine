@@ -305,3 +305,29 @@ def test_types_reach_continue_share_and_reject_bad_weights():
     assert continue_share(station, 0.66, typed) > continue_share(station, 0.66, plain) + 0.2
     with pytest.raises(ValueError):
         BettingConfig.from_mapping({"continue_types": [0.3, 0.95], "type_weight": 0.4})
+
+
+def test_by_street_entries_keep_each_streets_share():
+    events = [
+        {"type": "hand_start", "players": [{"name": "hero"}, {"name": "v"}]},
+        _act("v", "raise", "flop", amount=60, pot_size=100),
+        _act("v", "raise", "turn", amount=150, pot_size=220),
+        _act("v", "raise", "river", amount=400, pot_size=520),
+    ]
+    config = NarrowingConfig(by_street=True, river_bluff_scale=1.0, adaptive=False)
+    (entry,) = keep_fraction(events, "hero", config)
+    assert len(entry) == 4 and all(value < 1.0 for value in entry[:3]) and entry[3] > 0
+    flat = keep_fraction(events, "hero", NarrowingConfig(river_bluff_scale=1.0, adaptive=False))
+    assert abs(entry[0] * entry[1] * entry[2] - flat[0][0]) < 0.06
+
+
+def test_street_cut_keeps_turn_value_hands_after_a_scare_river():
+    from engine.pokerstove_equity import _narrow_entry, _narrow_on_board, _range_filtered_hands, _FULL_DECK
+
+    board = ("9h", "2c", "5d", "Qh", "As")
+    deck = [card for card in _FULL_DECK if card not in board]
+    base = _range_filtered_hands(deck, 1.0)
+    by_street = _narrow_entry(base, board, (1.0, 0.3, 0.5, 0.0))
+    at_once = _narrow_on_board(base, board, 0.15)
+    queens = lambda hands: sum(1 for a, b in hands if ("Q" in a[0] or "Q" in b[0]) and "A" not in a[0] + b[0])
+    assert queens(by_street) / len(by_street) > queens(at_once) / len(at_once)

@@ -656,11 +656,32 @@ def _narrow_on_board(range_hands, board, keep, bluff=0.0):
 
 
 def _keep_entry(entry):
-    """A per-opponent board_keep entry: a share, or a (share, bluff) pair."""
+    """A per-opponent board_keep entry: a share, a (share, bluff) pair, or
+    (flop, turn, river, bluff) street shares; returns (total share, bluff)."""
 
     if isinstance(entry, (tuple, list)):
+        if len(entry) == 4:
+            return float(entry[0]) * float(entry[1]) * float(entry[2]), float(entry[3])
         return float(entry[0]), float(entry[1])
     return float(entry), 0.0
+
+
+def _narrow_entry(range_hands, board, entry):
+    """Narrow ``range_hands`` for one opponent's board_keep entry. Street
+    shares cut on each street's own board in turn (flop cards, then flop and
+    turn, then all five); the bluff share applies to the river cut."""
+
+    if isinstance(entry, (tuple, list)) and len(entry) == 4:
+        hands = range_hands
+        for index, keep in enumerate(entry[:3]):
+            cards = 3 + index
+            if len(board) < cards or float(keep) >= 0.999:
+                continue
+            bluff = float(entry[3]) if index == 2 else 0.0
+            hands = _narrow_on_board(hands, tuple(board[:cards]), round(float(keep), 2), round(bluff, 2))
+        return hands
+    keep, bluff = _keep_entry(entry)
+    return _narrow_on_board(range_hands, board, round(keep, 2), round(bluff, 2))
 
 
 def _draw_hands_from_ranges(rng, ranges):
@@ -725,10 +746,7 @@ def _estimate_equity_cached(hero_cards, board, active_players, iterations, range
         # One kept share per opponent: each draws from its own narrowed range.
         if len(board) >= 3 and any(_keep_entry(entry)[0] < 0.999 for entry in board_keep):
             base = range_hands if range_hands is not None else _range_filtered_hands(available_cards, 1.0)
-            per_opponent = [
-                _narrow_on_board(base, board, round(keep, 2), round(bluff, 2))
-                for keep, bluff in map(_keep_entry, board_keep)
-            ]
+            per_opponent = [_narrow_entry(base, board, entry) for entry in board_keep]
             while len(per_opponent) < opponents:
                 per_opponent.append(base)
             per_opponent = per_opponent[:opponents]
@@ -863,6 +881,9 @@ def estimate_equity(
     )
     if isinstance(board_keep, (tuple, list)):
         def _clean(entry):
+            if isinstance(entry, (tuple, list)) and len(entry) == 4:
+                streets = tuple(min(1.0, max(0.0, round(float(value), 2))) for value in entry[:3])
+                return streets + (min(0.5, max(0.0, round(float(entry[3]), 2))),)
             keep, bluff = _keep_entry(entry)
             keep = min(1.0, max(0.0, round(keep, 2)))
             bluff = min(0.5, max(0.0, round(bluff, 2)))

@@ -67,6 +67,11 @@ class NarrowingConfig:
     # of their kept range from the weakest hands (the share that makes a
     # bluff-catcher indifferent against a balanced player). 0 = value only.
     river_bluff_scale: float = 0.0
+    # Narrow street by street: each street's actions cut the range on the
+    # board as it was on that street (a turn bet is ranked on the turn board),
+    # instead of all actions at once on the current board. Needs
+    # multiway "each". False: the old one-step cut.
+    by_street: bool = False
     # Read each street on its own (see street_profile): the sample on one
     # street worth as much as the player's all-street rate. 0: all streets
     # pooled.
@@ -243,9 +248,25 @@ def opponent_keeps(
 ) -> Dict[str, float]:
     """Each opponent still in the hand -> product of their postflop keeps."""
 
-    profiles = profiles or {}
+    return {
+        name: streets[0] * streets[1] * streets[2]
+        for name, streets in opponent_street_keeps(events, hero, config, profiles).items()
+    }
 
-    keeps: Dict[str, float] = {}
+
+def opponent_street_keeps(
+    events: Iterable[Mapping[str, Any]],
+    hero: str,
+    config: NarrowingConfig,
+    profiles: Mapping[str, Mapping[str, Any]] | None = None,
+) -> Dict[str, Tuple[float, float, float]]:
+    """Each opponent still in the hand -> (flop, turn, river) products of
+    their keeps on each street."""
+
+    profiles = profiles or {}
+    street_index = {street: index for index, street in enumerate(POSTFLOP_STREETS)}
+
+    keeps: Dict[str, list] = {}
     folded = set()
     for event in events:
         kind = event.get("type")
@@ -256,7 +277,7 @@ def opponent_keeps(
             for row in event.get("players", []) or []:
                 name = str(row.get("name") or "")
                 if name and name != hero:
-                    keeps[name] = 1.0
+                    keeps[name] = [1.0, 1.0, 1.0]
             continue
         if kind != "action":
             continue
@@ -266,11 +287,11 @@ def opponent_keeps(
         if event.get("action") == "fold":
             folded.add(player)
             continue
-        if str(event.get("street") or "") not in POSTFLOP_STREETS:
-            keeps.setdefault(player, 1.0)
-            continue
-        keeps[player] = keeps.get(player, 1.0) * action_keep(event, config, profiles.get(player))
-    return {name: value for name, value in keeps.items() if name not in folded}
+        row = keeps.setdefault(player, [1.0, 1.0, 1.0])
+        street = str(event.get("street") or "")
+        if street in street_index:
+            row[street_index[street]] *= action_keep(event, config, profiles.get(player))
+    return {name: tuple(value) for name, value in keeps.items() if name not in folded}
 
 
 def opponent_river_bluffs(
@@ -324,6 +345,13 @@ def keep_fraction(
 
     if config.multiway == "each":
         bluffs = opponent_river_bluffs(events, hero, config) if config.river_bluff_scale > 0 else {}
+        if config.by_street:
+            entries = []
+            for name, streets in opponent_street_keeps(events, hero, config, profiles).items():
+                cut = tuple(1.0 if value >= 0.999 else rounded(value) for value in streets)
+                bluff = round(bluffs.get(name, 0.0), 2) if cut[2] < 0.999 else 0.0
+                entries.append(cut + (bluff,))
+            return tuple(sorted(entries, key=lambda entry: (entry[0] * entry[1] * entry[2],) + entry))
         shares = opponent_keeps(events, hero, config, profiles)
         entries = []
         for name, value in shares.items():
