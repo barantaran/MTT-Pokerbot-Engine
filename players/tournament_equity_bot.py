@@ -71,6 +71,7 @@ class TournamentEquityBot(Bot):
         turn_call_margin=None,
         flop_raise_threshold_add=None,
         flop_bluff_raise=None,
+        range_order="score",
         close_spot_iterations=None,
         call_mix_band=None,
         committed_spr=None,
@@ -97,6 +98,10 @@ class TournamentEquityBot(Bot):
         # against the first bet of the flop. None: off.
         self.flop_raise_threshold_add = float(flop_raise_threshold_add or 0.0)
         self.flop_bluff_raise = dict(flop_bluff_raise) if flop_bluff_raise else None
+        # range_order "strong": narrow (3-bet and tighter) ranges are built in
+        # all-in equity order, so AK sits above small pairs; see
+        # engine.pokerstove_equity._STRONG_ORDER. "score" is the old order.
+        self.range_order = str(range_order or "score")
         # Item 8: when a postflop call is within close_spot_band of its
         # threshold, estimate again with this many Monte Carlo runs (None: off).
         self.close_spot_iterations = None if close_spot_iterations is None else int(close_spot_iterations)
@@ -154,6 +159,7 @@ class TournamentEquityBot(Bot):
                 opponent_position=game_state.get("opponent_position"),
                 opponent_stack_bb=game_state.get("opponent_stack_bb"),
                 range_profile=self.range_profile,
+                range_order=self.range_order,
                 position=position,
                 stack_bb=stack_bb,
                 players_left=game_state.get("players_left"),
@@ -946,6 +952,7 @@ class ConfiguredTournamentEquityBot(TournamentEquityBot):
         turn_call_margin=None,
         flop_raise_threshold_add=None,
         flop_bluff_raise=None,
+        range_order="score",
         close_spot_iterations=None,
         call_mix_band=None,
         committed_spr=None,
@@ -967,6 +974,7 @@ class ConfiguredTournamentEquityBot(TournamentEquityBot):
             turn_call_margin=turn_call_margin,
             flop_raise_threshold_add=flop_raise_threshold_add,
             flop_bluff_raise=flop_bluff_raise,
+            range_order=range_order,
             close_spot_iterations=close_spot_iterations,
             call_mix_band=call_mix_band,
             committed_spr=committed_spr,

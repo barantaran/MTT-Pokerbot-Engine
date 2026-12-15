@@ -281,3 +281,13 @@ def test_a_committed_call_drops_the_margin_but_a_deep_one_keeps_it(monkeypatch):
     assert act(bot, 300) == "call"       # all-in call: equity beats the price
     assert act(plain, 300) == "fold"     # old margin (river + 3-bet pot) folds it
     assert act(bot, 30000) == "fold"     # deep stacks keep the margin
+
+
+def test_strong_range_order_puts_ak_in_a_five_bet_range_and_small_pairs_out():
+    from engine.pokerstove_equity import _hand_class, _range_filtered_hands
+
+    deck = [rank + suit for rank in "23456789TJQKA" for suit in "cdhs"]
+    strong = {_hand_class(*hand) for hand in _range_filtered_hands(deck, 0.05, "strong")}
+    old = {_hand_class(*hand) for hand in _range_filtered_hands(deck, 0.05)}
+    assert {"AA", "KK", "AKs", "AKo"} <= strong and not {"44", "55"} & strong
+    assert "44" in old and "AKo" not in old  # the old order, kept for older configs

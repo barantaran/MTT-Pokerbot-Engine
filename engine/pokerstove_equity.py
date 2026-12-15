@@ -554,19 +554,50 @@ def _starting_hand_score(first, second):
     return score
 
 
+# The strongest quarter of starting hands, best first, ranked by all-in
+# equity against a top-10% range (the order a 3-bet, 4-bet or 5-bet range is
+# built in). ``_starting_hand_score`` alone puts every pocket pair above AK,
+# so a "top 5%" 5-bet range was AA-44 without AK and JJ looked far ahead in
+# 4-bet and 5-bet pots. Hands outside this list keep the old score order.
+_STRONG_ORDER = (
+    "AA KK QQ JJ AKs AKo TT AQs 99 AQo 88 AJs 77 AJo ATs KQs 66 55 44 33 22 KJs KQo QTs QJs "
+    "ATo A9s KTs T9s JTs 98s K9s A5s Q9s KJo 87s J9s K8s A8s A7s J8s A4s A3s K7s QJo QTo K5s "
+    "Q8s T8s 65s A9o T7s 97s KTo JTo"
+).split()
+_STRONG_RANK = {name: index for index, name in enumerate(_STRONG_ORDER)}
+
+
+def _hand_class(first, second):
+    high, low = sorted((first, second), key=lambda card: _RANK_VALUE[card[0]], reverse=True)
+    if high[0] == low[0]:
+        return high[0] + low[0]
+    return high[0] + low[0] + ("s" if high[1] == low[1] else "o")
+
+
+def _range_order_score(first, second):
+    rank = _STRONG_RANK.get(_hand_class(first, second))
+    if rank is not None:
+        return 100000 - rank
+    return _starting_hand_score(first, second)
+
+
 @lru_cache(maxsize=20000)
-def _range_filtered_hands_cached(available_cards, range_pct):
+def _range_filtered_hands_cached(available_cards, range_pct, order="score"):
     hands = list(itertools.combinations(available_cards, 2))
     if range_pct >= 0.999:
         return tuple(hands)
 
-    hands.sort(key=lambda hand: _starting_hand_score(hand[0], hand[1]), reverse=True)
+    score = _range_order_score if order == "strong" else _starting_hand_score
+    hands.sort(key=lambda hand: score(hand[0], hand[1]), reverse=True)
     hand_count = max(1, int(round(len(hands) * range_pct)))
     return tuple(hands[:hand_count])
 
 
-def _range_filtered_hands(available_cards, range_pct):
-    return _range_filtered_hands_cached(tuple(sorted(available_cards)), round(float(range_pct), 4))
+def _range_filtered_hands(available_cards, range_pct, order="score"):
+    """Top ``range_pct`` of starting hands. ``order`` "score" ranks by
+    ``_starting_hand_score`` (every pair above AK); "strong" puts the
+    ``_STRONG_ORDER`` quarter first, in that order."""
+    return _range_filtered_hands_cached(tuple(sorted(available_cards)), round(float(range_pct), 4), order)
 
 
 # Minimum strength, as a range percentile, of a hand that can still improve.
@@ -725,7 +756,7 @@ def _draw_opponent_hands(rng, range_hands, opponents):
 
 
 @lru_cache(maxsize=200000)
-def _estimate_equity_cached(hero_cards, board, active_players, iterations, range_pct, board_keep=1.0):
+def _estimate_equity_cached(hero_cards, board, active_players, iterations, range_pct, board_keep=1.0, range_order="score"):
     opponents = max(1, int(active_players) - 1)
     missing_board_cards = 5 - len(board)
 
@@ -740,7 +771,7 @@ def _estimate_equity_cached(hero_cards, board, active_players, iterations, range
 
     dead_cards = set(hero_cards + board)
     available_cards = [card for card in _FULL_DECK if card not in dead_cards]
-    range_hands = None if range_pct >= 0.999 else _range_filtered_hands(available_cards, range_pct)
+    range_hands = None if range_pct >= 0.999 else _range_filtered_hands(available_cards, range_pct, range_order)
     per_opponent = None
     if isinstance(board_keep, tuple):
         # One kept share per opponent: each draws from its own narrowed range.
@@ -844,6 +875,7 @@ def estimate_equity(
     player_range_sampling=True,
     player_range_sample_config=None,
     board_keep=1.0,
+    range_order="score",
 ):
     """
     Estimate hero equity against opponent ranges in Texas Hold'em.
@@ -892,7 +924,7 @@ def estimate_equity(
         board_keep = tuple(sorted((_clean(entry) for entry in board_keep), key=_keep_entry))
     else:
         board_keep = 1.0 if board_keep is None else min(1.0, max(0.0, float(board_keep)))
-    return _estimate_equity_cached(hero_cards, board, int(active_players), iterations, range_pct, board_keep)
+    return _estimate_equity_cached(hero_cards, board, int(active_players), iterations, range_pct, board_keep, str(range_order or "score"))
 
 
 def equity_cache_info():
