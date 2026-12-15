@@ -1,7 +1,7 @@
 """Play the cash bots yourself: one human seat at a 6-max table, in a browser.
 
-    python -m engine.human_table                      # 5 x conf_cash_reg_v15, http://127.0.0.1:8765
-    python -m engine.human_table --lineup conf_cash_reg_v15:3,tight_equity:1,aggressive_equity:1
+    python -m engine.human_table                      # 5 x conf_cash_reg_v20, http://127.0.0.1:8765
+    python -m engine.human_table --lineup conf_cash_reg_v20:3,tight_equity:1,aggressive_equity:1
 
 The table is the ladder's cash table (``engine.cash_session``): blinds 50/100
 chips, every hand starts at ``stack_bb`` big blinds, the button moves one seat
@@ -708,7 +708,7 @@ def parse_lineup(text: str) -> List[Dict[str, Any]]:
 
 def main(argv: Optional[List[str]] = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--lineup", default="conf_cash_reg_v15:5", help="bot:count,... filling the other seats")
+    parser.add_argument("--lineup", default="conf_cash_reg_v20:5", help="bot:count,... filling the other seats")
     parser.add_argument("--config", default="configs/cash/cash_ladder.json", help="cash and engine settings are read from it")
     parser.add_argument("--out", help="session folder (default runs/human/<time>); an existing one is resumed")
     parser.add_argument("--port", type=int, default=8765)
