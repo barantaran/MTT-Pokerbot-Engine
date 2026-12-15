@@ -82,6 +82,9 @@ class TournamentEquityBot(Bot):
         # Off by default: None keeps every existing bot's estimates unchanged.
         self.postflop_narrowing = NarrowingConfig.from_mapping(postflop_narrowing)
         self.postflop_betting = BettingConfig.from_mapping(postflop_betting)
+        # street -> this session's value bets by menu size and bluff spots:
+        # bluffs keep in balance with them (BettingConfig.bluff_equity).
+        self._bluff_books = {}
         # River calls need only the price: no later street to realize equity
         # on. None keeps the street/spot margin every existing bot uses.
         self.river_call_margin = None if river_call_margin is None else float(river_call_margin)
@@ -516,7 +519,13 @@ class TournamentEquityBot(Bot):
             ),
             cbet_texture=self._cbet_texture(game_state, hero, street),
             street={3: "flop", 4: "turn", 5: "river"}.get(street),
+            bluff_book=self._bluff_book(street),
         )
+        book = self._bluff_books[street]
+        if choice.bluff_spot:
+            book["spots"] += 1
+        elif choice.amount > 0 and choice.equity >= self.postflop_betting.value_equity:
+            book["value"][choice.menu] = book["value"].get(choice.menu, 0) + 1
         event = {
             "tool": "postflop_ev",
             "choice": round(choice.size, 2),
@@ -530,6 +539,15 @@ class TournamentEquityBot(Bot):
         if choice.amount > 0:
             return ("raise", choice.amount)
         return ("call", 0)
+
+    def _bluff_book(self, street):
+        """This session's bluff book for a street (3-5), started from the
+        configured prior (BettingConfig.bluff_prior)."""
+
+        if street not in self._bluff_books:
+            prior = self.postflop_betting.bluff_prior.get({3: "flop", 4: "turn", 5: "river"}.get(street), {})
+            self._bluff_books[street] = {"spots": prior.get("spots", 0.0), "value": dict(prior.get("value", {}))}
+        return self._bluff_books[street]
 
     def _cbet_texture(self, game_state, hero, street):
         """The flop's texture when hero made the last preflop raise and may

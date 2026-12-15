@@ -433,3 +433,73 @@ def test_river_bluff_catch_rejects_unknown_keys():
 
     with pytest.raises(ValueError):
         ConfiguredTournamentEquityBot(river_bluff_catch={"wieght": 1.0})
+
+
+BLUFFS = BettingConfig(bluff_equity=0.2)
+AIR = lambda keep: 0.10 * keep  # bluffs a folder (test_air_bluffs_a_folder_but_never_a_calling_station)
+
+
+def _bluff(book, seed, equity_by_keep=AIR):
+    import random
+
+    return choose_bet(
+        pot=1000,
+        max_bet=10000,
+        min_bet=100,
+        current_keeps={"v": 1.0},
+        profiles={"v": _profile(0.25)},
+        equity=lambda keeps: equity_by_keep(keeps[0]),
+        config=BLUFFS,
+        rng=random.Random(seed),
+        bluff_book=book,
+    )
+
+
+@pytest.mark.parametrize("value_size", [0.33, 1.0])
+def test_bluffs_take_the_sizes_hero_value_bets(value_size):
+    # Plenty of value bets: every bluff spot bluffs, nearly always at the
+    # value size, pot-sized ones included (polarized: nuts and air).
+    book = {"spots": 0, "value": {value_size: 1000}}
+    choices = [_bluff(book, seed) for seed in range(200)]
+    assert all(choice.bluff_spot and choice.amount > 0 for choice in choices)
+    assert sum(choice.size == pytest.approx(value_size) for choice in choices) >= 195
+    assert {choice.menu for choice in choices} <= {0.33, 0.66, 1.0}
+
+
+def test_bluffs_keep_to_the_budget_of_value_bets():
+    # 100 value bets of 2/3 pot back 100 * 0.66 / 1.66 = 40 bluffs: about
+    # 40% of 100 bluff spots bluff, and none without any value bets.
+    rate = lambda book: sum(_bluff(book, seed).amount > 0 for seed in range(400)) / 400
+    assert 0.3 < rate({"spots": 100, "value": {0.66: 100}}) < 0.5
+    assert rate({"spots": 999, "value": {}}) < 0.01
+    choice = _bluff({"spots": 999, "value": {}}, 0)
+    assert choice.bluff_spot and "bluff_rate" in choice.options
+
+
+def test_only_bluffs_use_the_book():
+    medium = _bluff({"spots": 999, "value": {}}, 0, equity_by_keep=lambda keep: 0.5)
+    assert not medium.bluff_spot and "bluff_rate" not in medium.options
+    off = _choose(AIR, _profile(0.25))  # bluff_equity 0: each hand picks its size
+    assert not off.bluff_spot and off.amount > 0 and off.size < CONFIG.big_size
+
+
+def test_bluff_prior_is_parsed_and_checked():
+    config = BettingConfig.from_mapping({"bluff_equity": 0.2, "bluff_prior": {"river": {"spots": 5, "value": {"0.33": 4}}}})
+    assert config.bluff_prior == {"river": {"spots": 5.0, "value": {0.33: 4.0}}}
+    with pytest.raises(ValueError):
+        BettingConfig.from_mapping({"bluff_prior": {"preflop": {"spots": 1}}})
+    with pytest.raises(ValueError):
+        BettingConfig.from_mapping({"bluff_prior": {"river": {"bluffs": 1}}})
+
+
+def test_bot_counts_its_value_bets_in_the_book_from_the_prior():
+    from players.tournament_equity_bot import ConfiguredTournamentEquityBot
+
+    prior = {"flop": {"spots": 3, "value": {"0.33": 2}}}
+    bot = ConfiguredTournamentEquityBot(postflop_betting={"bluff_equity": 0.2, "bluff_prior": prior})
+    state = _bot_state(["7s", "7d"], ["7h", "Kc", "2d"], villain_continue=0.9)
+    action, amount = bot.get_action(state)
+    assert action == "raise"
+    book = bot._bluff_books[3]
+    assert book["spots"] == 3 and sum(book["value"].values()) == 3  # the set's value bet
+    assert bot.postflop_betting.bluff_prior["flop"]["value"] == {0.33: 2.0}  # the prior is not changed

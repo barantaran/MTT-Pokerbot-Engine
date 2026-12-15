@@ -46,6 +46,25 @@ class BettingConfig:
     big_size: float = 0.9
     big_size_min_equity: float = 0.70
     big_size_station_continue: float = 0.85
+    # Bluffs: hands with less equity than bluff_equity (0 = off) do not pick
+    # their own size. Picked per hand, every bluff goes to the biggest size
+    # it may use (the most folds), so each size says whether the bet is a
+    # bluff: value-only pot bets, bluff-heavy 2/3 bets. Instead a balanced
+    # range puts size / (1 + size) bluffs behind each value bet of a size,
+    # and choose_bet's bluff_book counts hero's value bets by size (equity
+    # at least value_equity) and the spots where a bluff beat checking.
+    # Such a spot bluffs with probability budget / spots (at most 1), the
+    # budget being the sum of value bets times size / (1 + size), at a size
+    # drawn with weight (value bets there + 1) * size / (1 + size). Bluffs
+    # may use the big sizes too, as a solver's big bets are polarized (nuts
+    # and bluffs); medium hands still may not. The solver check of v15 had
+    # the bot bluffing the river about twice as often as the solver.
+    # bluff_prior: the book each street starts a session with, {street:
+    # {"spots": n, "value": {size: n}}}: a seat sees few river bluff spots
+    # in a session, so its own counts take over only slowly.
+    bluff_equity: float = 0.0
+    value_equity: float = 0.5
+    bluff_prior: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     # Mixed strategies: every option (check included) whose EV is within this
     # share of the pot of the best one may be played, weighted by closeness.
     # 0 always plays the best option.
@@ -119,6 +138,21 @@ class BettingConfig:
                     raise ValueError(f"postflop_betting.flop_cbet.{texture}.sizes must be positive pot fractions")
                 table[texture] = {"sizes": sizes, "check_bonus": float(entry.get("check_bonus", 0.0))}
             values["flop_cbet"] = table
+        if "bluff_prior" in values:
+            prior = {}
+            for street, entry in dict(values["bluff_prior"]).items():
+                if street not in POSTFLOP_STREETS:
+                    raise ValueError(f"postflop_betting.bluff_prior: unknown street {street!r}")
+                entry = dict(entry)
+                extra = set(entry) - {"spots", "value"}
+                if extra:
+                    raise ValueError(f"postflop_betting.bluff_prior.{street}: unknown keys {sorted(extra)}")
+                value = {float(size): float(count) for size, count in dict(entry.get("value", {})).items()}
+                spots = float(entry.get("spots", 0))
+                if spots < 0 or any(size <= 0 or count < 0 for size, count in value.items()):
+                    raise ValueError(f"postflop_betting.bluff_prior.{street}: counts must be >= 0, sizes > 0")
+                prior[street] = {"spots": spots, "value": value}
+            values["bluff_prior"] = prior
         return cls(**values)
 
 
@@ -169,6 +203,8 @@ class BetChoice:
     check_ev: float
     options: Dict[str, float] = field(default_factory=dict)
     equity: float = 0.0  # hero's equity against the current ranges
+    menu: float = 0.0  # the menu size bet (before the stack cap); 0.0 is a check
+    bluff_spot: bool = False  # a bluff beat checking here (bluff_equity)
 
 
 def aggressor_behind(events: Iterable[Mapping[str, Any]], hero: str, street: str) -> bool:
@@ -214,6 +250,7 @@ def choose_bet(
     rng: Optional[random.Random] = None,
     cbet_texture: Optional[str] = None,
     street: Optional[str] = None,
+    bluff_book: Optional[Mapping[str, Any]] = None,
 ) -> BetChoice:
     """Best of checking and each bet size.
 
@@ -225,6 +262,10 @@ def choose_bet(
     texture when hero is the preflop raiser c-betting the flop (uses
     ``config.flop_cbet``). ``street``: "flop", "turn" or "river", to read
     opponents' rates on this street (``config.street_prior``).
+    ``bluff_book``: on this street, hero's value bets so far by menu size
+    (``"value"``) and the spots where a bluff beat checking (``"spots"``),
+    to bluff in balance with them (``config.bluff_equity``). The caller
+    updates it from the choice.
     """
 
     names = sorted(current_keeps)
@@ -252,6 +293,7 @@ def choose_bet(
         best.options["lead"] = "checks to the aggressor"
         return best
     seen_amounts = set()
+    menu_of = {0: 0.0}
     candidates = [(0.0, 0, check_ev)]
     for size in sizes:
         amount = int(round(pot * size))
@@ -262,11 +304,12 @@ def choose_bet(
         continues = [continue_share(profiles.get(name), actual_size, config) for name in names]
         if (
             size >= config.big_size
-            and equity_now < config.big_size_min_equity
+            and config.bluff_equity <= equity_now < config.big_size_min_equity
             and min(continues) < config.big_size_station_continue
         ):
             continue
         seen_amounts.add(amount)
+        menu_of[amount] = size
         all_fold = 1.0
         for share in continues:
             all_fold *= 1.0 - share
@@ -279,6 +322,27 @@ def choose_bet(
         candidates.append((actual_size, amount, ev))
         if ev > best.ev and ev >= check_ev + config.min_edge_pot * pot:
             best.size, best.amount, best.ev = actual_size, amount, ev
+    if equity_now < config.bluff_equity and rng is not None and len(candidates) > 1:
+        book = bluff_book or {}
+        counts = book.get("value") or {}
+        bets = [(size, amount, ev, (counts.get(menu_of[amount], 0) + 1) * size / (1.0 + size)) for size, amount, ev in candidates[1:]]
+        roll = rng.random() * sum(weight for *_, weight in bets)
+        for size, amount, ev, weight in bets:
+            roll -= weight
+            if roll <= 0:
+                break
+        if best.amount > 0:  # a bluff beats checking here
+            budget = sum(count * menu / (1.0 + menu) for menu, count in counts.items())
+            rate = min(1.0, (budget + 1.0) / (book.get("spots", 0) + 1.0))
+            best.bluff_spot = True
+            best.options["bluff_rate"] = round(rate, 2)
+            if rng.random() < rate:
+                best.options["bluff_size"] = round(size, 2)
+                best.size, best.amount, best.ev = size, amount, ev
+            else:
+                best.size, best.amount, best.ev = 0.0, 0, check_ev
+        best.menu = menu_of[best.amount]
+        return best
     band = config.mix_band_pot * pot
     if band > 0 and rng is not None:
         weights = [(size, amount, ev, 1.0 - (best.ev - ev) / band) for size, amount, ev in candidates]
@@ -291,4 +355,5 @@ def choose_bet(
                 best.options["mixed"] = round(size, 2)
                 best.size, best.amount, best.ev = size, amount, ev
                 break
+    best.menu = menu_of[best.amount]
     return best
