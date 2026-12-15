@@ -540,3 +540,18 @@ def test_semi_bluff_draws_bluff_through_the_book_and_may_bet_big():
     assert not plain.bluff_spot and plain.size < config.big_size  # a 0.35 hand may not bet big
     off = choose_bet(rng=random.Random(0), draw=True, **dict(kwargs, config=BettingConfig(bluff_equity=0.2)))
     assert not off.bluff_spot
+
+
+def test_semi_bluff_min_size_keeps_draws_to_the_big_sizes():
+    import random
+
+    config = BettingConfig(bluff_equity=0.2, semi_bluff_draws=True, semi_bluff_min_size=0.9)
+    draw = lambda keep: 0.35 if keep >= 0.99 else 0.25
+    kwargs = dict(
+        pot=1000, max_bet=10000, min_bet=100, current_keeps={"v": 1.0}, profiles={"v": _profile(0.25)},
+        equity=lambda keeps: draw(keeps[0]), config=config, bluff_book={"spots": 0, "value": {0.33: 1000, 1.0: 1}},
+    )
+    bets = [choose_bet(rng=random.Random(seed), draw=True, **kwargs) for seed in range(40)]
+    assert all(choice.size >= 0.9 for choice in bets if choice.amount > 0)
+    air = dict(kwargs, equity=lambda keeps: 0.1)  # plain air still follows the value bets' sizes
+    assert any(choose_bet(rng=random.Random(seed), **air).size < 0.5 for seed in range(40))

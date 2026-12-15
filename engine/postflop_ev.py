@@ -69,6 +69,10 @@ class BettingConfig:
     bluff_equity: float = 0.0
     value_equity: float = 0.5
     semi_bluff_draws: bool = False
+    # Those draws bet only sizes of at least this pot fraction when the menu
+    # has one: solvers bet draws big, and the flop's small bets are mostly
+    # merged range bets. 0 = any size.
+    semi_bluff_min_size: float = 0.0
     bluff_prior: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     # Mixed strategies: every option (check included) whose EV is within this
     # share of the pot of the best one may be played, weighted by closeness.
@@ -338,6 +342,9 @@ def choose_bet(
         book = bluff_book or {}
         counts = book.get("value") or {}
         bets = [(size, amount, ev, (counts.get(menu_of[amount], 0) + 1) * size / (1.0 + size)) for size, amount, ev in candidates[1:]]
+        if equity_now >= config.bluff_equity and config.semi_bluff_min_size > 0:  # a draw
+            big = [bet for bet in bets if menu_of[bet[1]] >= config.semi_bluff_min_size - 1e-9]
+            bets = big or bets
         roll = rng.random() * sum(weight for *_, weight in bets)
         for size, amount, ev, weight in bets:
             roll -= weight
