@@ -178,6 +178,19 @@ def test_turn_call_margin_replaces_the_turn_margin_only():
         assert priced._call_margin(**dict(kwargs, street=street)) == default._call_margin(**dict(kwargs, street=street))
 
 
+def test_flop_call_margin_replaces_the_flop_margin_only():
+    from players.tournament_equity_bot import ConfiguredTournamentEquityBot
+
+    default = ConfiguredTournamentEquityBot()
+    priced = ConfiguredTournamentEquityBot(flop_call_margin=-0.02)
+    kwargs = dict(street=3, active_players=2, stack_bb=50, game_state={}, spot_type="srp", position="BB")
+    assert default._call_margin(**kwargs) > 0.03
+    assert priced._call_margin(**kwargs) == -0.02
+    assert priced._call_margin(**dict(kwargs, active_players=3)) == pytest.approx(-0.008)
+    for street in (4, 5):
+        assert priced._call_margin(**dict(kwargs, street=street)) == default._call_margin(**dict(kwargs, street=street))
+
+
 def _flop_bet_state(raises):
     state = _bot_state(["6h", "5h"], ["Kh", "9h", "2c"], villain_continue=0.6)
     state["_hand_events"][-1] = {
