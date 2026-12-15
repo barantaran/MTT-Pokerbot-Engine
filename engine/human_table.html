@@ -73,7 +73,7 @@
     <input id="slider" type="range" min="0" max="100" step="0.5">
     <span id="presets"></span>
     <span style="flex:1"></span>
-    <label><input type="checkbox" id="auto"> auto-deal</label>
+    <label><input type="checkbox" id="auto" checked> auto-deal</label>
     <button id="next" class="main" disabled>Next hand <small>(N)</small></button>
     <div id="status" style="width:100%"></div>
   </div>
@@ -256,6 +256,9 @@ document.addEventListener("keydown", e => {
   else if (k === "n" && !$("next").disabled) next();
 });
 setInterval(poll, 300); poll(); loadHands();
+// auto-deal is on unless switched off here before (remembered in this browser)
+$("auto").checked = localStorage.getItem("autoDeal") !== "off";
+$("auto").addEventListener("change", () => localStorage.setItem("autoDeal", $("auto").checked ? "on" : "off"));
 </script>
 </body>
 </html>
