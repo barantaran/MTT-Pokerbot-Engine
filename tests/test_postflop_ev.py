@@ -291,3 +291,132 @@ def test_strong_range_order_puts_ak_in_a_five_bet_range_and_small_pairs_out():
     old = {_hand_class(*hand) for hand in _range_filtered_hands(deck, 0.05)}
     assert {"AA", "KK", "AKs", "AKo"} <= strong and not {"44", "55"} & strong
     assert "44" in old and "AKo" not in old  # the old order, kept for older configs
+
+
+def _river_bet_state():
+    """Hero bet the flop and turn, the opponent called both and checks the river."""
+
+    def act(player, action, street, amount=0, call=0, pot=0):
+        return {"type": "action", "player": player, "action": action, "street": street,
+                "amount": amount, "call_amount": call, "pot_size": pot}
+
+    events = [
+        {"type": "hand_start", "players": [{"name": "hero"}, {"name": "v"}]},
+        act("hero", "raise", "preflop", 250, 150, 150), act("v", "call", "preflop", 150, 150, 400),
+        act("v", "check", "flop", 0, 0, 550), act("hero", "raise", "flop", 350, 0, 550),
+        act("v", "call", "flop", 350, 350, 900),
+        act("v", "check", "turn", 0, 0, 1250), act("hero", "raise", "turn", 900, 0, 1250),
+        act("v", "call", "turn", 900, 900, 2150),
+        act("v", "check", "river", 0, 0, 3050),
+    ]
+    state = _bot_state(["Th", "Ts"], ["Kd", "8d", "4s", "2c", "7h"], villain_continue=0.58)
+    state.update({"_hand_events": events, "pot_size": 3050, "stack_size": 8500})
+    return state
+
+
+@pytest.mark.parametrize("by_street", [False, True])
+def test_river_bets_cut_the_range_street_by_street_when_asked(monkeypatch, by_street):
+    import players.tournament_equity_bot as module
+
+    seen = []
+
+    def fake_equity(**kwargs):
+        seen.append(kwargs["board_keep"])
+        return 0.4
+
+    monkeypatch.setattr(module, "estimate_equity", fake_equity)
+    bot = module.ConfiguredTournamentEquityBot(
+        postflop_betting={"by_street": by_street},
+        postflop_narrowing={"by_street": True, "adaptive": False},
+    )
+    state = _river_bet_state()
+    bot.get_action(state)
+    assert state["_bot_tool_event"]["equity"] == 0.4
+    assert seen[0] == 1.0  # the plain estimate: nothing to call, no narrowing
+    now, bets = seen[1], [keep for keep in seen[2:] if keep != seen[1]]
+    assert bets, "each bet size asks for the continuing range"
+    if not by_street:
+        # one cut of all calls at once on the river board: 0.7 * 0.7
+        assert now == (0.5,) and all(isinstance(keep[0], float) for keep in bets)
+        return
+    # (flop, turn, river, bluff): each call cuts its own street, the river is
+    # still whole until hero's bet, whose continue share cuts the river alone
+    assert now == ((0.7, 0.7, 1.0, 0.0),)
+    for (entry,) in bets:
+        assert entry[:2] == (0.7, 0.7) and entry[2] < 1.0 and entry[3] == 0.0
+
+
+def _river_bluff_catch_state():
+    """Hero called the flop and turn bets; the opponent bets the river."""
+
+    def act(player, action, street, amount=0, call=0, pot=0):
+        return {"type": "action", "player": player, "action": action, "street": street,
+                "amount": amount, "call_amount": call, "pot_size": pot}
+
+    events = [
+        {"type": "hand_start", "players": [{"name": "hero"}, {"name": "v"}]},
+        act("v", "raise", "preflop", 250, 150, 150), act("hero", "call", "preflop", 150, 150, 400),
+        act("hero", "check", "flop", 0, 0, 550), act("v", "raise", "flop", 350, 0, 550),
+        act("hero", "call", "flop", 350, 350, 900),
+        act("hero", "check", "turn", 0, 0, 1250), act("v", "raise", "turn", 900, 0, 1250),
+        act("hero", "call", "turn", 900, 900, 2150),
+        act("hero", "check", "river", 0, 0, 3050), act("v", "raise", "river", 1500, 0, 3050),
+    ]
+    state = _bot_state(["Ks", "Qh"], ["Kd", "8d", "4s", "2c", "7h"], villain_continue=0.58)
+    state.update({"_hand_events": events, "pot_size": 4550, "stack_size": 7500, "call_amount": 1500})
+    return state
+
+
+@pytest.mark.parametrize("rule", [None, {"weight": 1.0, "margin": 0.05}, {"weight": 0.5, "margin": 0.05}])
+def test_river_bluff_catch_ranks_calls_by_the_pre_bet_range(monkeypatch, rule):
+    import players.tournament_equity_bot as module
+
+    def fake_equity(**kwargs):
+        (entry,) = kwargs["board_keep"]
+        # (flop, turn, river, bluff): the river bet cut leaves a bluff-catcher
+        # under the price; before the bet it is well ahead of it
+        return 0.40 if entry[2] == 1.0 and entry[3] == 0.0 else 0.15
+
+    monkeypatch.setattr(module, "estimate_equity", fake_equity)
+    bot = module.ConfiguredTournamentEquityBot(
+        postflop_narrowing={"by_street": True, "adaptive": False, "river_bluff_scale": 1.0},
+        river_call_margin=0.0,
+        river_bluff_catch=rule,
+    )
+    state = _river_bluff_catch_state()
+    action, _ = bot.get_action(state)
+    events = [event for event in state.get("_bot_tool_events") or [] if event["tool"] == "river_bluff_catch"]
+    if rule is None:
+        assert action == "fold" and not events  # 0.15 < price 1500 / 7550 = 0.199
+        return
+    expected = 0.5 * 0.15 + 0.5 * 0.35 if rule["weight"] == 0.5 else 0.35
+    assert action == "call"
+    assert events[0]["prebet_equity"] == 0.40 and events[0]["call_equity"] == pytest.approx(expected, abs=1e-3)
+
+
+def test_river_bluff_catch_keeps_the_plain_equity_against_a_raise(monkeypatch):
+    import players.tournament_equity_bot as module
+
+    monkeypatch.setattr(module, "estimate_equity", lambda **kwargs: 0.15)
+    bot = module.ConfiguredTournamentEquityBot(
+        postflop_narrowing={"by_street": True, "adaptive": False},
+        river_call_margin=0.0,
+        river_bluff_catch={"weight": 1.0, "margin": 0.05},
+    )
+    state = _river_bluff_catch_state()
+    state["_hand_events"] += [
+        {"type": "action", "player": "hero", "action": "raise", "street": "river", "amount": 4000,
+         "call_amount": 1500, "pot_size": 4550},
+        {"type": "action", "player": "v", "action": "raise", "street": "river", "amount": 7500,
+         "call_amount": 2500, "pot_size": 8550},
+    ]
+    action, _ = bot.get_action(state)
+    assert action == "fold"
+    assert not [event for event in state.get("_bot_tool_events") or [] if event["tool"] == "river_bluff_catch"]
+
+
+def test_river_bluff_catch_rejects_unknown_keys():
+    from players.tournament_equity_bot import ConfiguredTournamentEquityBot
+
+    with pytest.raises(ValueError):
+        ConfiguredTournamentEquityBot(river_bluff_catch={"wieght": 1.0})

@@ -75,6 +75,13 @@ class BettingConfig:
     # typical player only.
     continue_types: Tuple[float, ...] = ()
     type_weight: float = 0.0
+    # Cut each opponent's range street by street, on each street's own board
+    # (as range_narrowing's by_street does for calls), instead of all their
+    # keeps at once on the current board. The one-step cut ranks a flop or
+    # turn call by river strength, so the draws a player called with drop
+    # out and the river range is all made hands: a hand like two pair then
+    # reads near zero equity, checks behind as if beaten or bets as a bluff.
+    by_street: bool = False
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | bool | None) -> "BettingConfig | None":
@@ -161,6 +168,7 @@ class BetChoice:
     ev: float
     check_ev: float
     options: Dict[str, float] = field(default_factory=dict)
+    equity: float = 0.0  # hero's equity against the current ranges
 
 
 def aggressor_behind(events: Iterable[Mapping[str, Any]], hero: str, street: str) -> bool:
@@ -237,7 +245,7 @@ def choose_bet(
         # narrow menu gives way to the full one: a station pays bigger bets.
         sizes = texture["sizes"] if scale >= 0.5 else tuple(sorted(set(texture["sizes"]) | set(config.sizes)))
         check_ev += texture["check_bonus"] * scale * pot
-    best = BetChoice(0.0, 0, check_ev, check_ev, {"check": round(check_ev, 1)})
+    best = BetChoice(0.0, 0, check_ev, check_ev, {"check": round(check_ev, 1)}, equity_now)
     if texture:
         best.options["texture"] = cbet_texture
     if leading and equity_now < config.lead_min_equity:

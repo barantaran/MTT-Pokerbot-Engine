@@ -13,7 +13,7 @@ from engine.player_interface import Bot
 from engine.pokerstove_equity import estimate_equity, pot_odds
 from engine.board_texture import flop_texture
 from engine.postflop_ev import BettingConfig, aggressor_behind, choose_bet
-from engine.range_narrowing import NarrowingConfig, keep_fraction, opponent_keeps
+from engine.range_narrowing import NarrowingConfig, keep_fraction, opponent_keeps, opponent_street_keeps
 
 
 _SPOT_TIGHTNESS = {
@@ -75,6 +75,7 @@ class TournamentEquityBot(Bot):
         close_spot_iterations=None,
         call_mix_band=None,
         committed_spr=None,
+        river_bluff_catch=None,
     ):
         super().__init__("TournamentEquityBot")
         # Off by default: None keeps every existing bot's estimates unchanged.
@@ -113,6 +114,26 @@ class TournamentEquityBot(Bot):
         # its (positive) call margin scaled down toward 0: with most of the
         # stack in, the bot calls whenever its equity beats the price.
         self.committed_spr = float(committed_spr or 0.0)
+        # Heads-up river call or fold against the first bet of the river.
+        # The bettor's range model (top of the range plus a bluff share that
+        # makes a bluff-catcher indifferent) gives every hand between their
+        # bluffs and their value the same equity, about the price: the v15
+        # solver check found 60% of river calls within 0.05 of the price and
+        # the solver calling half of them whatever the estimate said. The
+        # hand's equity against the bettor's range before the bet ranks
+        # bluff-catchers the way the solver does: the call equity is
+        # (1 - weight) * equity + weight * (pre-bet equity - margin).
+        # None: off.
+        self.river_bluff_catch = None
+        if river_bluff_catch:
+            values = dict(river_bluff_catch)
+            unknown = set(values) - {"weight", "margin"}
+            if unknown:
+                raise ValueError(f"unknown river_bluff_catch keys: {sorted(unknown)}")
+            self.river_bluff_catch = {
+                "weight": min(1.0, max(0.0, float(values.get("weight", 1.0)))),
+                "margin": float(values.get("margin", 0.0)),
+            }
         self.last_board_keep = 1.0
         self.use_preflop_spot_range = bool(use_preflop_spot_range)
         self.range_profile = str(range_profile or "legacy")
@@ -280,6 +301,29 @@ class TournamentEquityBot(Bot):
             close_args = dict(equity_args, iterations=self.close_spot_iterations)
             equity = estimate_equity(**close_args, board_keep=self._board_keep(game_state, street))
 
+        call_equity = equity
+        if (
+            self.river_bluff_catch
+            and street == 5
+            and call_amount > 0
+            and active_players == 2
+            and equity_args is not None
+            and _raises_this_street(game_state, "river") == 1
+        ):
+            prebet = self._prebet_equity(game_state, equity_args)
+            if prebet is not None:
+                weight, margin = self.river_bluff_catch["weight"], self.river_bluff_catch["margin"]
+                call_equity = (1.0 - weight) * equity + weight * (prebet - margin)
+                if equity >= raise_threshold:
+                    call_equity = max(call_equity, equity)
+                game_state.setdefault("_bot_tool_events", []).append({
+                    "tool": "river_bluff_catch",
+                    "equity": round(equity, 3),
+                    "prebet_equity": round(prebet, 3),
+                    "call_equity": round(call_equity, 3),
+                    "price": round(required_equity + call_margin, 3),
+                })
+
         if (
             self.flop_bluff_raise
             and call_amount > 0
@@ -310,13 +354,13 @@ class TournamentEquityBot(Bot):
                 ))
 
         threshold = required_equity + call_margin
-        if call_amount > 0 and street >= 3 and self.call_mix_band > 0 and abs(equity - threshold) < self.call_mix_band:
-            call_share = 0.5 + (equity - threshold) / (2.0 * self.call_mix_band)
+        if call_amount > 0 and street >= 3 and self.call_mix_band > 0 and abs(call_equity - threshold) < self.call_mix_band:
+            call_share = 0.5 + (call_equity - threshold) / (2.0 * self.call_mix_band)
             if self._decision_rng(game_state).random() >= call_share:
                 return ("fold", 0)
             if not (can_raise and equity >= raise_threshold):
                 return ("call", 0)
-        elif call_amount > 0 and equity < threshold:
+        elif call_amount > 0 and call_equity < threshold:
             return ("fold", 0)
 
         if can_raise and equity >= raise_threshold:
@@ -332,7 +376,34 @@ class TournamentEquityBot(Bot):
                 raise_threshold=raise_threshold,
             ))
 
-        return ("call", 0) if call_amount == 0 or equity >= required_equity + call_margin else ("fold", 0)
+        return ("call", 0) if call_amount == 0 or call_equity >= required_equity + call_margin else ("fold", 0)
+
+    def _prebet_equity(self, game_state, equity_args):
+        """Equity against the opponents' ranges as they were before this
+        river's betting: each street's calls and bets cut on its own board,
+        the river left whole and without a bluff share. None without
+        narrowing."""
+
+        narrowing = self.postflop_narrowing
+        if narrowing is None:
+            return None
+        streets = opponent_street_keeps(
+            game_state.get("_hand_events") or [],
+            str(game_state.get("player_id") or ""),
+            narrowing,
+            game_state.get("postflop_stats") or None,
+        )
+        if not streets:
+            return None
+
+        def share(value):
+            return 1.0 if value >= 0.999 else max(narrowing.floor, round(round(min(1.0, value) / 0.05) * 0.05, 2))
+
+        entries = tuple((share(cut[0]), share(cut[1]), 1.0, 0.0) for cut in streets.values())
+        args = dict(equity_args)
+        if self.close_spot_iterations:
+            args["iterations"] = self.close_spot_iterations
+        return estimate_equity(**args, board_keep=entries)
 
     def _call_margin(self, *, street, active_players, stack_bb, game_state, spot_type, position):
         if street == 5 and self.river_call_margin is not None:
@@ -391,17 +462,34 @@ class TournamentEquityBot(Bot):
 
         hero = str(game_state.get("player_id") or "")
         profiles = game_state.get("postflop_stats") or {}
-        keeps = opponent_keeps(
-            game_state.get("_hand_events") or [],
-            hero,
-            self.postflop_narrowing or NarrowingConfig(),
-            profiles,
-        )
-        keeps = {name: keep for name, keep in keeps.items() if not profiles or name in profiles}
+        events = game_state.get("_hand_events") or []
+        narrowing = self.postflop_narrowing or NarrowingConfig()
+        by_street = bool(self.postflop_betting.by_street)
+        if by_street:
+            streets = opponent_street_keeps(events, hero, narrowing, profiles)
+            streets = {name: cut for name, cut in streets.items() if not profiles or name in profiles}
+            keeps = {name: cut[0] * cut[1] * cut[2] for name, cut in streets.items()}
+        else:
+            keeps = opponent_keeps(events, hero, narrowing, profiles)
+            keeps = {name: keep for name, keep in keeps.items() if not profiles or name in profiles}
+        names = sorted(keeps)  # choose_bet passes shares in this order
+        now_index = min(2, max(0, int(street) - 3))
+
+        def share_of(value):
+            return max(0.05, round(round(value / 0.05) * 0.05, 2))
 
         def equity_for(shares):
-            rounded = tuple(max(0.05, round(round(share / 0.05) * 0.05, 2)) for share in shares)
-            return estimate_equity(**equity_args, board_keep=rounded)
+            if not by_street:
+                return estimate_equity(**equity_args, board_keep=tuple(share_of(share) for share in shares))
+            # A share below the opponent's current keep is this bet's
+            # continue share: it cuts this street's range, on this board.
+            entries = []
+            for name, share in zip(names, shares):
+                cut = list(streets[name])
+                if keeps[name] > 0:
+                    cut[now_index] *= share / keeps[name]
+                entries.append(tuple(1.0 if value >= 0.999 else share_of(value) for value in cut) + (0.0,))
+            return estimate_equity(**equity_args, board_keep=tuple(entries))
 
         choice = choose_bet(
             pot=pot_size,
@@ -424,6 +512,7 @@ class TournamentEquityBot(Bot):
             "tool": "postflop_ev",
             "choice": round(choice.size, 2),
             "options": dict(choice.options),
+            "equity": round(choice.equity, 3),
         }
         if "_bot_tool_event" not in game_state:
             game_state["_bot_tool_event"] = event
@@ -956,6 +1045,7 @@ class ConfiguredTournamentEquityBot(TournamentEquityBot):
         close_spot_iterations=None,
         call_mix_band=None,
         committed_spr=None,
+        river_bluff_catch=None,
     ):
         super().__init__(
             use_preflop_spot_range=use_preflop_spot_range,
@@ -978,6 +1068,7 @@ class ConfiguredTournamentEquityBot(TournamentEquityBot):
             close_spot_iterations=close_spot_iterations,
             call_mix_band=call_mix_band,
             committed_spr=committed_spr,
+            river_bluff_catch=river_bluff_catch,
         )
         self.name = "ConfiguredTournamentEquityBot"
 
