@@ -65,3 +65,32 @@ def flop_texture(board: Sequence[str]) -> str:
     if ranks[0] >= RANKS.index("T") and not wet:
         return "high_dry"
     return "low_wet"
+
+
+def strong_draw(hole: Sequence[Union[str, int]], board: Sequence[Union[str, int]]) -> bool:
+    """A flush draw or an open-ended straight draw that uses a hole card, on
+    the flop or turn: the hands solvers bluff big with before the river.
+    Gutshots and made straights or flushes are not draws here."""
+
+    if len(board) not in (3, 4) or len(hole) != 2:
+        return False
+    cards = list(hole) + list(board)
+    suits = Counter(_suit(card) for card in cards)
+    hole_suits = {_suit(card) for card in hole}
+    if any(count >= 5 for count in suits.values()):
+        return False
+    if any(suits[suit] == 4 for suit in hole_suits):
+        return True
+    ranks = {_rank(card) for card in cards}
+    hole_ranks = {_rank(card) for card in hole}
+    if 12 in ranks:
+        ranks |= {-1}
+    if 12 in hole_ranks:
+        hole_ranks |= {-1}
+    if any(all(r in ranks for r in range(low, low + 5)) for low in range(-1, 9)):
+        return False  # a made straight
+    for low in range(0, 9):  # low - 1 and low + 4 both exist as ranks: open-ended
+        run = range(low, low + 4)
+        if all(r in ranks for r in run) and hole_ranks & set(run) and low + 3 <= 11:
+            return True
+    return False

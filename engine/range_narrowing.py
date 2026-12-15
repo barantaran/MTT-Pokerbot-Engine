@@ -67,6 +67,10 @@ class NarrowingConfig:
     # of their kept range from the weakest hands (the share that makes a
     # bluff-catcher indifferent against a balanced player). 0 = value only.
     river_bluff_scale: float = 0.0
+    # The same for turn bets (by_street only): without it a turn barrel was
+    # all strong hands and draws, and the bot folded overpairs that the
+    # solver calls 100% (JJ on 8-2-4-3 facing a pot-size turn bet).
+    turn_bluff_scale: float = 0.0
     # Narrow street by street: each street's actions cut the range on the
     # board as it was on that street (a turn bet is ranked on the turn board),
     # instead of all actions at once on the current board. Needs
@@ -298,16 +302,20 @@ def opponent_river_bluffs(
     events: Iterable[Mapping[str, Any]],
     hero: str,
     config: NarrowingConfig,
+    street: str = "river",
+    scale: float | None = None,
 ) -> Dict[str, float]:
-    """Opponent -> bluff share of their river range, for those whose last
-    river action was a bet or raise (see ``river_bluff_scale``)."""
+    """Opponent -> bluff share of their range on ``street``, for those whose
+    last action there was a bet or raise (see ``river_bluff_scale``)."""
+
+    scale = config.river_bluff_scale if scale is None else scale
 
     last: Dict[str, Mapping[str, Any]] = {}
     for event in events:
         if event.get("type") == "hand_start":
             last = {}
             continue
-        if event.get("type") != "action" or str(event.get("street") or "") != "river":
+        if event.get("type") != "action" or str(event.get("street") or "") != street:
             continue
         player = str(event.get("player") or "")
         if player and player != hero:
@@ -320,7 +328,7 @@ def opponent_river_bluffs(
         pot = float(event.get("pot_size", 0) or 0) + call  # the pot after calling
         bet = float(event.get("amount", 0) or 0) - call  # amount is the total put in
         size = min(2.0, bet / pot) if pot > 0 and bet > 0 else 1.0
-        shares[name] = config.river_bluff_scale * size / (1.0 + 2.0 * size)
+        shares[name] = scale * size / (1.0 + 2.0 * size)
     return shares
 
 
@@ -346,11 +354,17 @@ def keep_fraction(
     if config.multiway == "each":
         bluffs = opponent_river_bluffs(events, hero, config) if config.river_bluff_scale > 0 else {}
         if config.by_street:
+            turn_bluffs = (
+                opponent_river_bluffs(events, hero, config, "turn", config.turn_bluff_scale)
+                if config.turn_bluff_scale > 0
+                else {}
+            )
             entries = []
             for name, streets in opponent_street_keeps(events, hero, config, profiles).items():
                 cut = tuple(1.0 if value >= 0.999 else rounded(value) for value in streets)
                 bluff = round(bluffs.get(name, 0.0), 2) if cut[2] < 0.999 else 0.0
-                entries.append(cut + (bluff,))
+                turn_bluff = round(turn_bluffs.get(name, 0.0), 2) if cut[1] < 0.999 else 0.0
+                entries.append(cut + (bluff,) + ((turn_bluff,) if turn_bluff > 0 else ()))
             return tuple(sorted(entries, key=lambda entry: (entry[0] * entry[1] * entry[2],) + entry))
         shares = opponent_keeps(events, hero, config, profiles)
         entries = []

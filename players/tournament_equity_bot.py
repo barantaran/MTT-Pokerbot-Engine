@@ -11,7 +11,7 @@ from engine.bot_tools import (
 from engine.icm import calculate_exact_icm
 from engine.player_interface import Bot
 from engine.pokerstove_equity import estimate_equity, pot_odds
-from engine.board_texture import flop_texture
+from engine.board_texture import flop_texture, strong_draw
 from engine.postflop_ev import BettingConfig, aggressor_behind, choose_bet
 from engine.range_narrowing import NarrowingConfig, keep_fraction, opponent_keeps, opponent_street_keeps
 
@@ -520,6 +520,8 @@ class TournamentEquityBot(Bot):
             cbet_texture=self._cbet_texture(game_state, hero, street),
             street={3: "flop", 4: "turn", 5: "river"}.get(street),
             bluff_book=self._bluff_book(street),
+            draw=bool(self.postflop_betting.semi_bluff_draws)
+            and strong_draw(game_state.get("hole_cards") or [], game_state.get("board_cards") or []),
         )
         book = self._bluff_books[street]
         if choice.bluff_spot:

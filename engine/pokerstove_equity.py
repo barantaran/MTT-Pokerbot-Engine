@@ -658,8 +658,8 @@ def _narrow_on_board(range_hands, board, keep, bluff=0.0):
     Strength is the hand's percentile among the range on this board (made
     hands only), raised to a floor for draws, so a flush draw ranks with a
     decent pair. ``bluff`` > 0 on a complete board makes that share of the
-    kept hands the weakest of the range instead (a polarized river bet:
-    value plus busted draws and air).
+    kept hands the weakest of the range instead (a polarized turn or river
+    bet: value plus air; turn draws already rank high).
     """
 
     if keep >= 0.999 or len(board) < 3:
@@ -680,7 +680,7 @@ def _narrow_on_board(range_hands, board, keep, bluff=0.0):
         reverse=True,
     )
     count = max(_MIN_NARROWED_HANDS, int(round(len(range_hands) * keep)))
-    bluffs = int(round(count * bluff)) if len(board) >= 5 and bluff > 0 else 0
+    bluffs = int(round(count * bluff)) if len(board) >= 4 and bluff > 0 else 0
     bluffs = min(bluffs, max(0, len(scored) - (count - bluffs)))
     chosen = scored[: count - bluffs] + (scored[len(scored) - bluffs :] if bluffs else [])
     return tuple(range_hands[index] for index in chosen)
@@ -688,10 +688,11 @@ def _narrow_on_board(range_hands, board, keep, bluff=0.0):
 
 def _keep_entry(entry):
     """A per-opponent board_keep entry: a share, a (share, bluff) pair, or
-    (flop, turn, river, bluff) street shares; returns (total share, bluff)."""
+    (flop, turn, river, bluff[, turn bluff]) street shares; returns (total
+    share, bluff)."""
 
     if isinstance(entry, (tuple, list)):
-        if len(entry) == 4:
+        if len(entry) in (4, 5):
             return float(entry[0]) * float(entry[1]) * float(entry[2]), float(entry[3])
         return float(entry[0]), float(entry[1])
     return float(entry), 0.0
@@ -700,15 +701,16 @@ def _keep_entry(entry):
 def _narrow_entry(range_hands, board, entry):
     """Narrow ``range_hands`` for one opponent's board_keep entry. Street
     shares cut on each street's own board in turn (flop cards, then flop and
-    turn, then all five); the bluff share applies to the river cut."""
+    turn, then all five); the bluff share applies to the river cut, and a
+    fifth value to the turn cut."""
 
-    if isinstance(entry, (tuple, list)) and len(entry) == 4:
+    if isinstance(entry, (tuple, list)) and len(entry) in (4, 5):
         hands = range_hands
         for index, keep in enumerate(entry[:3]):
             cards = 3 + index
             if len(board) < cards or float(keep) >= 0.999:
                 continue
-            bluff = float(entry[3]) if index == 2 else 0.0
+            bluff = float(entry[3]) if index == 2 else (float(entry[4]) if index == 1 and len(entry) == 5 else 0.0)
             hands = _narrow_on_board(hands, tuple(board[:cards]), round(float(keep), 2), round(bluff, 2))
         return hands
     keep, bluff = _keep_entry(entry)
@@ -913,9 +915,9 @@ def estimate_equity(
     )
     if isinstance(board_keep, (tuple, list)):
         def _clean(entry):
-            if isinstance(entry, (tuple, list)) and len(entry) == 4:
+            if isinstance(entry, (tuple, list)) and len(entry) in (4, 5):
                 streets = tuple(min(1.0, max(0.0, round(float(value), 2))) for value in entry[:3])
-                return streets + (min(0.5, max(0.0, round(float(entry[3]), 2))),)
+                return streets + tuple(min(0.5, max(0.0, round(float(value), 2))) for value in entry[3:])
             keep, bluff = _keep_entry(entry)
             keep = min(1.0, max(0.0, round(keep, 2)))
             bluff = min(0.5, max(0.0, round(bluff, 2)))

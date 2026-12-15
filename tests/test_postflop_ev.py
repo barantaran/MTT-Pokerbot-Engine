@@ -503,3 +503,40 @@ def test_bot_counts_its_value_bets_in_the_book_from_the_prior():
     book = bot._bluff_books[3]
     assert book["spots"] == 3 and sum(book["value"].values()) == 3  # the set's value bet
     assert bot.postflop_betting.bluff_prior["flop"]["value"] == {0.33: 2.0}  # the prior is not changed
+
+
+@pytest.mark.parametrize(
+    "hole, board, expected",
+    [
+        (["Ah", "5h"], ["Kh", "9h", "2c"], True),  # nut flush draw
+        (["8s", "9d"], ["Tc", "Jh", "2s"], True),  # open-ended
+        (["Ks", "Qd"], ["Jc", "Th", "2s", "3d"], True),  # open-ended on the turn
+        (["As", "2d"], ["3c", "4h", "Ks"], False),  # wheel draw: one end
+        (["8s", "9d"], ["Tc", "Jh", "Qs"], False),  # a made straight
+        (["Kh", "Qh"], ["2h", "7h", "9h"], False),  # a made flush
+        (["2c", "3d"], ["Ts", "Js", "Qs"], False),  # the draw is all on the board
+        (["8s", "9d"], ["Tc", "Jh", "2s", "3d", "4c"], False),  # the river: no draws
+    ],
+)
+def test_strong_draws_are_flush_and_open_ended_draws_with_a_hole_card(hole, board, expected):
+    from engine.board_texture import strong_draw
+
+    assert strong_draw(hole, board) is expected
+
+
+def test_semi_bluff_draws_bluff_through_the_book_and_may_bet_big():
+    import random
+
+    config = BettingConfig(bluff_equity=0.2, semi_bluff_draws=True)
+    draw = lambda keep: 0.35 if keep >= 0.99 else 0.25  # a draw that folds out better hands
+    kwargs = dict(
+        pot=1000, max_bet=10000, min_bet=100, current_keeps={"v": 1.0}, profiles={"v": _profile(0.25)},
+        equity=lambda keeps: draw(keeps[0]), config=config, bluff_book={"spots": 0, "value": {1.0: 1000}},
+    )
+    as_draw = [choose_bet(rng=random.Random(seed), draw=True, **kwargs) for seed in range(50)]
+    assert all(choice.bluff_spot for choice in as_draw)
+    assert sum(choice.size == pytest.approx(1.0) for choice in as_draw) >= 45
+    plain = choose_bet(rng=random.Random(0), draw=False, **kwargs)
+    assert not plain.bluff_spot and plain.size < config.big_size  # a 0.35 hand may not bet big
+    off = choose_bet(rng=random.Random(0), draw=True, **dict(kwargs, config=BettingConfig(bluff_equity=0.2)))
+    assert not off.bluff_spot

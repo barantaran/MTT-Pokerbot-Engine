@@ -219,8 +219,8 @@ def test_a_river_bet_range_is_polarized_with_the_weakest_hands():
     assert len(polar) == len(value)
     assert frozenset(("4s", "3c")) in polar and frozenset(("4s", "3c")) not in value  # air bluffs
     assert frozenset(("As", "Ad")) in polar  # still the value
-    turn = board[:4]
-    assert _narrow_on_board(full, turn, 0.2, 0.3) == _narrow_on_board(full, turn, 0.2)  # river only
+    flop = board[:3]
+    assert _narrow_on_board(full, flop, 0.2, 0.3) == _narrow_on_board(full, flop, 0.2)  # turn and river only
 
 
 def test_river_bluff_share_follows_the_bet_size_and_only_the_bettor():
@@ -331,3 +331,28 @@ def test_street_cut_keeps_turn_value_hands_after_a_scare_river():
     at_once = _narrow_on_board(base, board, 0.15)
     queens = lambda hands: sum(1 for a, b in hands if ("Q" in a[0] or "Q" in b[0]) and "A" not in a[0] + b[0])
     assert queens(by_street) / len(by_street) > queens(at_once) / len(at_once)
+
+
+def test_turn_bluff_share_adds_air_to_a_turn_bettors_range():
+    from engine.pokerstove_equity import _narrow_entry, _range_filtered_hands, _FULL_DECK, estimate_equity
+
+    events = [
+        {"type": "hand_start", "players": [{"name": "hero"}, {"name": "v"}]},
+        _act("v", "raise", "flop", amount=60, pot_size=100),
+        _act("v", "raise", "turn", amount=220, pot_size=220),
+    ]
+    plain = NarrowingConfig(by_street=True, adaptive=False)
+    (entry,) = keep_fraction(events, "hero", plain)
+    assert len(entry) == 4
+    polar = NarrowingConfig(by_street=True, adaptive=False, turn_bluff_scale=1.0)
+    (bluffy,) = keep_fraction(events, "hero", polar)
+    assert bluffy[:4] == entry and bluffy[4] == pytest.approx(1 / 3, abs=0.01)
+    called = [events[0], _act("v", "raise", "flop", amount=60, pot_size=100), _act("v", "call", "turn", amount=150, pot_size=370)]
+    assert len(keep_fraction(called, "hero", polar)[0]) == 4  # a turn call is not a bluff
+
+    board = ("8h", "2s", "4c", "3d")
+    deck = [card for card in _FULL_DECK if card not in board + ("Jc", "Js")]
+    base = _range_filtered_hands(deck, 0.3)
+    assert len(_narrow_entry(base, board, bluffy)) == len(_narrow_entry(base, board, entry))
+    jacks = lambda keep: estimate_equity([Card.new("Jc"), Card.new("Js")], [Card.new(card) for card in board], 2, iterations=3000, opponent_range_pct=0.1, board_keep=keep)
+    assert jacks((bluffy,)) > jacks((entry,)) + 0.12  # a 3-bet pot: JJ calls a barrel

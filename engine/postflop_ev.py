@@ -62,8 +62,13 @@ class BettingConfig:
     # bluff_prior: the book each street starts a session with, {street:
     # {"spots": n, "value": {size: n}}}: a seat sees few river bluff spots
     # in a session, so its own counts take over only slowly.
+    # semi_bluff_draws: on the flop and turn a strong draw (choose_bet's
+    # draw) bluffs the same way unless it is already a value hand: equity
+    # cannot tell a draw from a weak pair, and without draws the flop's
+    # overbets were ~95% strong hands.
     bluff_equity: float = 0.0
     value_equity: float = 0.5
+    semi_bluff_draws: bool = False
     bluff_prior: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     # Mixed strategies: every option (check included) whose EV is within this
     # share of the pot of the best one may be played, weighted by closeness.
@@ -251,6 +256,7 @@ def choose_bet(
     cbet_texture: Optional[str] = None,
     street: Optional[str] = None,
     bluff_book: Optional[Mapping[str, Any]] = None,
+    draw: bool = False,
 ) -> BetChoice:
     """Best of checking and each bet size.
 
@@ -265,7 +271,8 @@ def choose_bet(
     ``bluff_book``: on this street, hero's value bets so far by menu size
     (``"value"``) and the spots where a bluff beat checking (``"spots"``),
     to bluff in balance with them (``config.bluff_equity``). The caller
-    updates it from the choice.
+    updates it from the choice. ``draw``: hero holds a strong draw
+    (``config.semi_bluff_draws``).
     """
 
     names = sorted(current_keeps)
@@ -292,6 +299,10 @@ def choose_bet(
     if leading and equity_now < config.lead_min_equity:
         best.options["lead"] = "checks to the aggressor"
         return best
+    bluffing = config.bluff_equity > 0 and (
+        equity_now < config.bluff_equity
+        or (draw and config.semi_bluff_draws and equity_now < config.big_size_min_equity)
+    )
     seen_amounts = set()
     menu_of = {0: 0.0}
     candidates = [(0.0, 0, check_ev)]
@@ -304,7 +315,8 @@ def choose_bet(
         continues = [continue_share(profiles.get(name), actual_size, config) for name in names]
         if (
             size >= config.big_size
-            and config.bluff_equity <= equity_now < config.big_size_min_equity
+            and not bluffing
+            and equity_now < config.big_size_min_equity
             and min(continues) < config.big_size_station_continue
         ):
             continue
@@ -322,7 +334,7 @@ def choose_bet(
         candidates.append((actual_size, amount, ev))
         if ev > best.ev and ev >= check_ev + config.min_edge_pot * pot:
             best.size, best.amount, best.ev = actual_size, amount, ev
-    if equity_now < config.bluff_equity and rng is not None and len(candidates) > 1:
+    if bluffing and rng is not None and len(candidates) > 1:
         book = bluff_book or {}
         counts = book.get("value") or {}
         bets = [(size, amount, ev, (counts.get(menu_of[amount], 0) + 1) * size / (1.0 + size)) for size, amount, ev in candidates[1:]]
