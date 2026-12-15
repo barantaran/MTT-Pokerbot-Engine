@@ -94,6 +94,17 @@ class HumanTableTests(unittest.TestCase):
             again = _session(Path(tmp))
             self.assertEqual(again.hand_no, session.records[-1]["hand_no"])
             self.assertEqual(again.hero_net, session.hero_net)
+            # and the bots' public read of the hero: the same stats as the
+            # table that played the hands, and new hands numbered after them
+            self.assertEqual(
+                again.table.stats_tracker.player_snapshot(HERO),
+                session.table.stats_tracker.player_snapshot(HERO),
+            )
+            self.assertEqual(
+                again.table.stats_tracker.postflop_snapshot(HERO),
+                session.table.stats_tracker.postflop_snapshot(HERO),
+            )
+            self.assertEqual(again.table.hand_id, again.hand_no)
 
     def test_hand_history_balances(self):
         with tempfile.TemporaryDirectory() as tmp:

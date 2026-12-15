@@ -6,7 +6,9 @@
 The table is the ladder's cash table (``engine.cash_session``): blinds 50/100
 chips, every hand starts at ``stack_bb`` big blinds, the button moves one seat
 a hand. The bots keep their memory and the table its public stats for the
-whole session, so they read you as you play, from your actions only.
+whole session, so they read you as you play, from your actions only. A
+resumed session folder replays its hands into those stats first, so the
+bots still know you after a restart.
 
 The page only ever gets what a player at a real table would see: your cards,
 the board, the actions, and the cards shown at showdown. The bots' reasoning
@@ -382,7 +384,12 @@ class TrainerSession:
 
     # files ---------------------------------------------------------------
     def _load_existing(self) -> None:
-        """Resume a session folder: keep numbering, net and tags."""
+        """Resume a session folder: keep numbering, net and tags, and the
+        table's public stats, so the bots still read you after a restart.
+
+        The saved hands are replayed into the stats tracker under their
+        session hand number (the table's own hand ids restart at 1 with each
+        run), and the table numbers new hands after them."""
 
         path = self.out_dir / "hands.jsonl"
         if path.exists():
@@ -392,6 +399,9 @@ class TrainerSession:
                     self.records.append(row)
                     self.hand_no = max(self.hand_no, int(row.get("hand_no", 0)))
                     self.hero_net += int(row.get("hero_net", 0))
+                    for event in row.get("events") or []:
+                        self.table.stats_tracker.observe_event(dict(event, hand_id=int(row.get("hand_no", 0))))
+            self.table.hand_id = self.hand_no
         tags = self.out_dir / "tags.jsonl"
         if tags.exists():
             for line in tags.open():
