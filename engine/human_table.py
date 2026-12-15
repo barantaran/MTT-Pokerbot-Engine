@@ -532,6 +532,7 @@ class TrainerSession:
             "bb100": round(100.0 * net / bb / hands, 1) if hands else 0.0,
             "out_dir": str(self.out_dir),
             "error": error,
+            "bots": sorted({pop for name, pop in (getattr(self, "population", None) or {}).items() if name != HERO}),
         }
         if current is None:
             return {"session": session, "hand": None, "decision": None}

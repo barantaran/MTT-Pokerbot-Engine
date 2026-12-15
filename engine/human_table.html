@@ -57,6 +57,7 @@
   #hhview { white-space:pre-wrap; font:12px ui-monospace, Consolas, monospace; background:#0d1714; padding:8px; border-radius:6px; display:none; max-height:320px; overflow:auto; }
   a { color:var(--gold); }
   .err { color:#ff8a8a; font-weight:700; }
+  .muted { color:#9aa4b2; font-size:12px; margin-top:4px; }
 </style>
 </head>
 <body>
@@ -124,6 +125,7 @@ async function api(path, body) {
 function render() {
   const s = S.session;
   $("stats").innerHTML = `<h3>Session</h3>Hands <b>${s.hands}</b> · Net <b class="${s.net_bb<0?'neg':'pos2'}">${fmt(s.net_bb)} bb</b> · <b>${fmt(s.bb100)}</b> bb/100`
+    + (s.bots && s.bots.length ? `<div class="muted">Bots: ${s.bots.map(b => b.replace("cash_reg_", "")).join(", ")}</div>` : "")
     + (s.error ? `<div class="err">Error: ${s.error}</div>` : "");
   const h = S.hand, d = S.decision;
   const table = $("table");
