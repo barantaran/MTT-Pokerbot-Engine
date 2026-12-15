@@ -178,6 +178,40 @@ def test_turn_call_margin_replaces_the_turn_margin_only():
         assert priced._call_margin(**dict(kwargs, street=street)) == default._call_margin(**dict(kwargs, street=street))
 
 
+def _flop_bet_state(raises):
+    state = _bot_state(["6h", "5h"], ["Kh", "9h", "2c"], villain_continue=0.6)
+    state["_hand_events"][-1] = {
+        "type": "action", "player": "v", "action": "raise", "street": "flop",
+        "amount": 300, "call_amount": 0, "pot_size": 600,
+    }
+    for _ in range(raises - 1):
+        state["_hand_events"].append(dict(state["_hand_events"][-1]))
+    state["call_amount"] = 300
+    state["pot_size"] = 900
+    return state
+
+
+def test_flop_bluff_raise_raises_draws_against_the_first_bet_only():
+    from players.tournament_equity_bot import ConfiguredTournamentEquityBot
+
+    always = {"min_equity": 0.0, "max_equity": 0.6, "rate": 1.0}
+    state = _flop_bet_state(1)
+    assert ConfiguredTournamentEquityBot(flop_bluff_raise=always).get_action(state)[0] == "raise"
+    assert any(t["tool"] == "flop_bluff_raise" for t in state["_bot_tool_events"])
+    assert ConfiguredTournamentEquityBot(flop_bluff_raise=dict(always, rate=0.0)).get_action(_flop_bet_state(1))[0] != "raise"
+    assert ConfiguredTournamentEquityBot(flop_bluff_raise=always).get_action(_flop_bet_state(2))[0] != "raise"
+
+
+def test_flop_raise_threshold_add_moves_the_flop_value_raise_threshold():
+    from players.tournament_equity_bot import ConfiguredTournamentEquityBot
+
+    state = _bot_state(["Ks", "Kd"], ["Kh", "9h", "2c"], villain_continue=0.6)  # a set: raises either way
+    state["_hand_events"][-1] = {"type": "action", "player": "v", "action": "raise", "street": "flop", "amount": 300, "call_amount": 0, "pot_size": 600}
+    state.update(call_amount=300, pot_size=900)
+    assert ConfiguredTournamentEquityBot(flop_raise_threshold_add=0.05).get_action(state)[0] == "raise"
+    assert ConfiguredTournamentEquityBot(flop_raise_threshold_add=0.5).get_action(dict(state))[0] != "raise"
+
+
 def test_close_spots_are_estimated_again_with_more_runs(monkeypatch):
     import players.tournament_equity_bot as module
 

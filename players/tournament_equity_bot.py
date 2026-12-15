@@ -33,6 +33,16 @@ _SPOT_TIGHTNESS = {
 }
 
 
+
+def _raises_this_street(game_state, street):
+    """Bets and raises made so far on ``street`` ("flop", "turn", "river")."""
+
+    return sum(
+        1
+        for event in game_state.get("_hand_events") or []
+        if event.get("type") == "action" and event.get("street") == street and event.get("action") == "raise"
+    )
+
 class TournamentEquityBot(Bot):
     """
     Equity bot with explicit MTT risk controls.
@@ -59,6 +69,8 @@ class TournamentEquityBot(Bot):
         postflop_betting=None,
         river_call_margin=None,
         turn_call_margin=None,
+        flop_raise_threshold_add=None,
+        flop_bluff_raise=None,
         close_spot_iterations=None,
         call_mix_band=None,
         committed_spr=None,
@@ -75,6 +87,16 @@ class TournamentEquityBot(Bot):
         # under the price: the turn equity ignores what the call wins on the
         # river. A negative margin calls slightly under the pot odds.
         self.turn_call_margin = None if turn_call_margin is None else float(turn_call_margin)
+        # Flop raises against a bet. The v12 solver check (1242 heads-up
+        # spots) found the bots raised value hands more often than the solver
+        # (25% vs 18% of hands worth a call) and never bluff-raised (solver:
+        # 11% of its raises): a raise always meant a strong hand.
+        # flop_raise_threshold_add moves the flop raise threshold for value;
+        # flop_bluff_raise {"min_equity", "max_equity", "rate"} raises that
+        # share of heads-up hands in the equity band (draws, weak pairs)
+        # against the first bet of the flop. None: off.
+        self.flop_raise_threshold_add = float(flop_raise_threshold_add or 0.0)
+        self.flop_bluff_raise = dict(flop_bluff_raise) if flop_bluff_raise else None
         # Item 8: when a postflop call is within close_spot_band of its
         # threshold, estimate again with this many Monte Carlo runs (None: off).
         self.close_spot_iterations = None if close_spot_iterations is None else int(close_spot_iterations)
@@ -167,6 +189,8 @@ class TournamentEquityBot(Bot):
             game_state=game_state,
             spot_type=spot_type,
         )
+        if street == 3 and call_amount > 0:
+            raise_threshold += self.flop_raise_threshold_add
         context = self._apply_tools(
             DecisionContext(
                 equity=equity,
@@ -249,6 +273,35 @@ class TournamentEquityBot(Bot):
         ):
             close_args = dict(equity_args, iterations=self.close_spot_iterations)
             equity = estimate_equity(**close_args, board_keep=self._board_keep(game_state, street))
+
+        if (
+            self.flop_bluff_raise
+            and call_amount > 0
+            and street == 3
+            and can_raise
+            and active_players == 2
+            and equity < raise_threshold
+            and self.flop_bluff_raise["min_equity"] <= equity < self.flop_bluff_raise["max_equity"]
+            and stack_size >= 3 * (pot_size + call_amount)
+            and _raises_this_street(game_state, "flop") == 1
+        ):
+            rng = self._decision_rng(game_state)
+            rng.random()  # the first draw is the call mix's; use the next one
+            if rng.random() < self.flop_bluff_raise["rate"]:
+                game_state.setdefault("_bot_tool_events", []).append(
+                    {"tool": "flop_bluff_raise", "equity": round(equity, 3)}
+                )
+                return ("raise", self._raise_size(
+                    street=street,
+                    pot_size=pot_size,
+                    big_blind=big_blind,
+                    min_raise=min_raise,
+                    max_raise_extra=max_raise_extra,
+                    spot_type=spot_type,
+                    position=position,
+                    equity=raise_threshold,
+                    raise_threshold=raise_threshold,
+                ))
 
         threshold = required_equity + call_margin
         if call_amount > 0 and street >= 3 and self.call_mix_band > 0 and abs(equity - threshold) < self.call_mix_band:
@@ -891,6 +944,8 @@ class ConfiguredTournamentEquityBot(TournamentEquityBot):
         postflop_betting=None,
         river_call_margin=None,
         turn_call_margin=None,
+        flop_raise_threshold_add=None,
+        flop_bluff_raise=None,
         close_spot_iterations=None,
         call_mix_band=None,
         committed_spr=None,
@@ -910,6 +965,8 @@ class ConfiguredTournamentEquityBot(TournamentEquityBot):
             postflop_betting=postflop_betting,
             river_call_margin=river_call_margin,
             turn_call_margin=turn_call_margin,
+            flop_raise_threshold_add=flop_raise_threshold_add,
+            flop_bluff_raise=flop_bluff_raise,
             close_spot_iterations=close_spot_iterations,
             call_mix_band=call_mix_band,
             committed_spr=committed_spr,
