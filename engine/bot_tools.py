@@ -3,7 +3,7 @@ from __future__ import annotations
 import inspect
 from functools import lru_cache
 from dataclasses import dataclass, replace
-from typing import Any, Dict, Iterable, Mapping, Protocol
+from typing import Any, Dict, Iterable, Mapping, Optional, Protocol
 
 from engine.icm import calculate_exact_icm
 from engine.open_charts import (
@@ -1627,9 +1627,16 @@ class FacingReraiseTool:
         suited_realization: float = 0.0,
         pair_realization: float = 0.0,
         connector_realization: float = 0.0,
+        width_scale: Optional[Mapping[str, float]] = None,
     ):
         self.priority = int(priority)
         self.enabled = bool(enabled)
+        # "<hero position> vs <re-raiser position>" -> factor on the 3-bet
+        # range width, after the re-raiser's observed rate: that rate is over
+        # all positions, and a blind 3-bets a steal far wider (solver BB vs
+        # SB ~20%). v22 folded AQo, KQs, KJs in the SB to a BB 3-bet and only
+        # called AK, where the solver 4-bets it.
+        self.width_scale = {str(key): max(0.2, float(value)) for key, value in (width_scale or {}).items()}
         self.value_only_three_bet_rate = max(0.0, float(value_only_three_bet_rate))
         self.playability = dict(
             suited=float(suited_realization), pair=float(pair_realization), connector=float(connector_realization)
@@ -1687,6 +1694,9 @@ class FacingReraiseTool:
         weight, observed = self._observed_three_bet_rate(game_state)
         if weight > 0 and context.spot_type == "three_bet" and observed > 0:
             width += weight * (max(0.02, observed) - width)
+        if context.spot_type == "three_bet" and not facing_all_in and self.width_scale:
+            aggressor = str(game_state.get("opponent_position") or "")
+            width *= self.width_scale.get(f"{context.position} vs {aggressor}", 1.0)
         return max(0.02, min(0.40, width))
 
     def apply(self, context: DecisionContext, game_state: Mapping[str, Any]) -> DecisionContext:

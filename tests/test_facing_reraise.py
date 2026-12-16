@@ -115,3 +115,28 @@ class FacingReraiseTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# 100 BB cash: the small blind opened to 3 BB, the big blind 3-bet to 11.1 BB.
+SB_VS_BB_3BET = dict(
+    pot_size=1410, stack_size=9700, call_amount=810, min_raise=810, active_players=2,
+    preflop_spot_type="three_bet", current_bet=300, position="SB",
+    opponent_position="BB", opponent_stack_size=8890, table_stacks=[10000] * 6,
+)
+
+
+class BlindVersusBlindThreeBetTests(unittest.TestCase):
+    def test_width_scale_widens_the_big_blinds_3bet_range(self):
+        # v23 read a BB 3-bet of a SB open as an 11% range: it folded KQs and
+        # AJo and only called AK, where the solver continues and 4-bets AK.
+        old, new = bot("conf_cash_reg_v23"), bot("conf_cash_reg_v24")
+        for hand in ("KsQs", "KsJs", "AsJd"):
+            self.assertEqual(old.get_action(state(hand, **SB_VS_BB_3BET))[0], "fold", hand)
+            self.assertEqual(new.get_action(state(hand, **SB_VS_BB_3BET))[0], "call", hand)
+        self.assertEqual(old.get_action(state("AsKd", **SB_VS_BB_3BET))[0], "call")
+        self.assertEqual(new.get_action(state("AsKd", **SB_VS_BB_3BET))[0], "raise")
+        self.assertEqual(new.get_action(state("7s2d", **SB_VS_BB_3BET))[0], "fold")
+        # other matchups keep the old width
+        other = dict(SB_VS_BB_3BET, position="CO", opponent_position="BTN")
+        for hand in ("KsQs", "AsKd", "AsJd"):
+            self.assertEqual(old.get_action(state(hand, **other)), new.get_action(state(hand, **other)), hand)
