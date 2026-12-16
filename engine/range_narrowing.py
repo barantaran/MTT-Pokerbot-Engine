@@ -71,6 +71,13 @@ class NarrowingConfig:
     # all strong hands and draws, and the bot folded overpairs that the
     # solver calls 100% (JJ on 8-2-4-3 facing a pot-size turn bet).
     turn_bluff_scale: float = 0.0
+    # In a pot re-raised preflop each street's keep is raised to this power
+    # (< 1 keeps more). The per-action shares are for a player's whole
+    # range; a 3-bettor's is already its top ~10% and the solver bets most
+    # of it, so the same cuts left only sets and AA-QQ: in the v24 duel 3-bet
+    # pots were 14% of turn decisions facing a bet and 61% of their solver
+    # loss (JJ folded on 8-2-4-3). 1.0 = off.
+    reraised_keep_power: float = 1.0
     # Narrow street by street: each street's actions cut the range on the
     # board as it was on that street (a turn bet is ranked on the turn board),
     # instead of all actions at once on the current board. Needs
@@ -272,12 +279,13 @@ def opponent_street_keeps(
 
     keeps: Dict[str, list] = {}
     folded = set()
+    preflop_raises = 0
     for event in events:
         kind = event.get("type")
         if kind == "hand_start":
             # The table passes this hand's events only, but be safe if a
             # longer log is passed: start over at each hand.
-            keeps, folded = {}, set()
+            keeps, folded, preflop_raises = {}, set(), 0
             for row in event.get("players", []) or []:
                 name = str(row.get("name") or "")
                 if name and name != hero:
@@ -286,6 +294,8 @@ def opponent_street_keeps(
         if kind != "action":
             continue
         player = str(event.get("player") or "")
+        if event.get("street") == "preflop" and event.get("action") == "raise":
+            preflop_raises += 1
         if not player or player == hero:
             continue
         if event.get("action") == "fold":
@@ -295,6 +305,9 @@ def opponent_street_keeps(
         street = str(event.get("street") or "")
         if street in street_index:
             row[street_index[street]] *= action_keep(event, config, profiles.get(player))
+    power = config.reraised_keep_power
+    if preflop_raises >= 2 and 0 < power < 1:
+        keeps = {name: [value ** power for value in row] for name, row in keeps.items()}
     return {name: tuple(value) for name, value in keeps.items() if name not in folded}
 
 
