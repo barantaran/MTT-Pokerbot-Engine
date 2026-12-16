@@ -76,8 +76,11 @@ class NarrowingConfig:
     # range; a 3-bettor's is already its top ~10% and the solver bets most
     # of it, so the same cuts left only sets and AA-QQ: in the v24 duel 3-bet
     # pots were 14% of turn decisions facing a bet and 61% of their solver
-    # loss (JJ folded on 8-2-4-3). 1.0 = off.
-    reraised_keep_power: float = 1.0
+    # loss (JJ folded on 8-2-4-3). 1.0 = off. A list gives one power per
+    # street (flop, turn, river): at 0.5 on every street the v25 duel called
+    # 93% of flop bets in 3-bet pots (solver 69%); v24's flop and turn fold
+    # rates there already matched the solver's, its river ones did not.
+    reraised_keep_power: Any = 1.0
     # Narrow street by street: each street's actions cut the range on the
     # board as it was on that street (a turn bet is ranked on the turn board),
     # instead of all actions at once on the current board. Needs
@@ -94,6 +97,13 @@ class NarrowingConfig:
     bet_types: Tuple[float, ...] = ()
     type_weight: float = 0.0
 
+    def street_powers(self) -> Tuple[float, float, float]:
+        power = self.reraised_keep_power
+        values = tuple(power) if isinstance(power, (list, tuple)) else (power,) * 3
+        if len(values) != 3:
+            raise ValueError("postflop_narrowing.reraised_keep_power: one value or three (flop, turn, river)")
+        return tuple(min(1.0, max(0.05, float(value))) for value in values)
+
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | bool | None) -> "NarrowingConfig | None":
         if raw is None or raw is False:
@@ -106,6 +116,8 @@ class NarrowingConfig:
         unknown = set(values) - set(cls.__dataclass_fields__)
         if unknown:
             raise ValueError(f"unknown postflop_narrowing keys: {sorted(unknown)}")
+        if isinstance(values.get("reraised_keep_power"), list):
+            values["reraised_keep_power"] = tuple(float(value) for value in values["reraised_keep_power"])
         for key in ("continue_types", "bet_types"):
             if key in values:
                 values[key] = tuple(float(rate) for rate in values[key])
@@ -305,9 +317,9 @@ def opponent_street_keeps(
         street = str(event.get("street") or "")
         if street in street_index:
             row[street_index[street]] *= action_keep(event, config, profiles.get(player))
-    power = config.reraised_keep_power
-    if preflop_raises >= 2 and 0 < power < 1:
-        keeps = {name: [value ** power for value in row] for name, row in keeps.items()}
+    powers = config.street_powers()
+    if preflop_raises >= 2 and any(power < 1 for power in powers):
+        keeps = {name: [value ** power for value, power in zip(row, powers)] for name, row in keeps.items()}
     return {name: tuple(value) for name, value in keeps.items() if name not in folded}
 
 

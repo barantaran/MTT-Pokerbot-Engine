@@ -384,3 +384,21 @@ def test_reraised_pot_keeps_more_of_a_tight_range():
     board = [Card.new(card) for card in ("8h", "2s", "4c", "3d")]
     jacks = lambda keep: estimate_equity([Card.new("Jc"), Card.new("Js")], board, 2, iterations=3000, opponent_range_pct=0.1, board_keep=(keep,))
     assert jacks(cut) < 0.3 and jacks(kept) > 0.34  # the pot bet asks for 0.33
+
+
+def test_reraised_keep_power_per_street():
+    events = [
+        _start("hero", "v"),
+        _act("hero", "raise", "preflop", amount=250, pot_size=150),
+        _act("v", "raise", "preflop", amount=750, call_amount=250, pot_size=400),
+        _act("hero", "call", "preflop", amount=500, call_amount=500, pot_size=1150),
+        _act("v", "raise", "flop", amount=1238, pot_size=1650),
+        _act("v", "raise", "turn", amount=4126, pot_size=4126),
+        _act("v", "raise", "river", amount=4000, pot_size=9000),
+    ]
+    plain = NarrowingConfig(by_street=True, adaptive=False)
+    river = NarrowingConfig.from_mapping({"by_street": True, "adaptive": False, "reraised_keep_power": [1, 1, 0.5]})
+    (cut,), (kept,) = keep_fraction(events, "hero", plain), keep_fraction(events, "hero", river)
+    assert kept[:2] == cut[:2] and kept[2] > cut[2]
+    with pytest.raises(ValueError):
+        NarrowingConfig(reraised_keep_power=[1, 0.5]).street_powers()
