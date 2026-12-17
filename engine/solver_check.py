@@ -29,6 +29,7 @@ import collections
 import glob
 import json
 import math
+import random
 import time
 import urllib.request
 from pathlib import Path
@@ -534,16 +535,51 @@ def summarize(decisions: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
-def format_table(title: str, groups: Mapping[str, List[Dict[str, Any]]], total_hands: float) -> str:
-    lines = [title, f"{'spot':<26}{'decisions':>10}{'in mix':>9}{'mistakes':>10}{'loss bb/dec':>13}{'bb/100':>9}"]
+def deal_of(hand_id: str) -> str:
+    """The deal a scored copy comes from: its id less the seat rotation and the
+    player ("table-seed-rotation-player" -> "table-seed")."""
+
+    return hand_id.rsplit("-", 2)[0]
+
+
+def deal_spread(decisions: Sequence[Mapping[str, Any]], deals: Sequence[str], total_hands: float,
+                seed: int = 0, rounds: int = 1000) -> Tuple[float, float, float]:
+    """A spot's bb/100 90% range when the solved deals are drawn again (a
+    bootstrap over deals: one lucky or unlucky deal moves a spot a lot), and
+    the share of its loss from its single costliest deal."""
+
+    per_deal: Dict[str, float] = collections.defaultdict(float)
+    for d in decisions:
+        if isinstance(d.get("loss"), (int, float)):
+            per_deal[d.get("deal") or deal_of(d["hand"])] += d["loss"]
+    total = sum(per_deal.values())
+    if not deals or total <= 0:
+        return 0.0, 0.0, 0.0
+    values = [per_deal.get(deal, 0.0) for deal in deals]
+    rng = random.Random(seed)
+    sums = sorted(sum(rng.choice(values) for _ in values) for _ in range(rounds))
+    scale = 100 / max(1, total_hands)
+    return sums[int(0.05 * rounds)] * scale, sums[int(0.95 * rounds) - 1] * scale, max(per_deal.values()) / total
+
+
+def format_table(title: str, groups: Mapping[str, List[Dict[str, Any]]], total_hands: float,
+                 deals: Sequence[str] = (), seed: int = 0) -> str:
+    head = f"{'spot':<26}{'decisions':>10}{'in mix':>9}{'mistakes':>10}{'loss bb/dec':>13}{'bb/100':>9}"
+    if deals:
+        head += f"{'90% range':>13}{'top deal':>10}"
+    lines = [title, head]
     for key in sorted(groups, key=lambda k: -summarize(groups[k]).get("total_loss_bb", 0)):
         s = summarize(groups[key])
         if not s["n"]:
             continue
-        lines.append(
+        line = (
             f"{key:<26}{s['n']:>10}{s['in_solver_mix']:>9.0%}{s['mistake_rate']:>10.0%}"
             f"{s['mean_loss_bb']:>13.3f}{100 * s['total_loss_bb'] / max(1, total_hands):>9.1f}"
         )
+        if deals:
+            low, high, top = deal_spread(groups[key], deals, total_hands, seed)
+            line += f"{f'{low:.1f}-{high:.1f}':>13}{top:>10.0%}"
+        lines.append(line)
     return "\n".join(lines)
 
 
@@ -561,6 +597,10 @@ def main(argv: List[str] | None = None) -> None:
     parser.add_argument("--target", type=float, default=0.5, help="flop accuracy, %% of the pot")
     parser.add_argument("--iterations", type=int, default=400)
     parser.add_argument("--out", help="write the full result as JSON here")
+    parser.add_argument("--sample", choices=("random", "first"), default="random",
+                        help="which distinct flops --max-flops solves: a seeded random draw over all "
+                             "deals, or the first ones in file order (the old way: the earliest deals only)")
+    parser.add_argument("--seed", type=int, default=0, help="seed of --sample random and of the bootstrap")
     parser.add_argument("--reuse", action="store_true",
                         help="read flop results GTOpen already saved under --name instead of solving again")
     args = parser.parse_args(argv)
@@ -616,17 +656,23 @@ def main(argv: List[str] | None = None) -> None:
                 continue
             seen_jobs[key] = job
             job["_meta"]["copies"] = [job["id"]]
-            if not args.max_flops or len(jobs) >= args.max_flops:
-                job["_meta"]["skip"] = "over --max-flops"
-                continue
-            fitted = fit_spot(server, job)
-            if fitted is None:
-                job["_meta"]["skip"] = "tree too big for the card"
-                continue
-            job["_meta"]["fitted"] = fitted
-            if fitted:
-                fit_notes[fitted] += 1
-            jobs.append(job)
+    order = list(seen_jobs.values())
+    if args.sample == "random":
+        # spread the solved flops over every deal: the first ones in file order
+        # are the same few hundred deals in every check
+        random.Random(args.seed).shuffle(order)
+    for job in order:
+        if not args.max_flops or len(jobs) >= args.max_flops:
+            job["_meta"]["skip"] = "over --max-flops"
+            continue
+        fitted = fit_spot(server, job)
+        if fitted is None:
+            job["_meta"]["skip"] = "tree too big for the card"
+            continue
+        job["_meta"]["fitted"] = fitted
+        if fitted:
+            fit_notes[fitted] += 1
+        jobs.append(job)
     for job in seen_jobs.values():
         if job["_meta"].get("skip"):
             skips[job["_meta"]["skip"]] += len(job["_meta"]["copies"])
@@ -672,6 +718,7 @@ def main(argv: List[str] | None = None) -> None:
                     decision["table"] = job["_meta"]["table"]
                     decision["node"] = postflop_node(decision, job["_meta"])
                     decision["hand"] = copy_id
+                    decision["deal"] = deal_of(copy_id)
                     decision["combo"] = job["combo"]
                     decision["added"] = job["_meta"]["added"]
                     decision["fitted"] = job["_meta"].get("fitted")
@@ -690,8 +737,13 @@ def main(argv: List[str] | None = None) -> None:
         print()
         # bb/100 over all the bot's hands, as if every heads-up flop were like the solved ones
         scale = hero_hands * solved_flops / max(1, hu_flops)
-        print(format_table(f"POSTFLOP ({solved_flops} of {hu_flops} heads-up flops solved; bb/100 extrapolated)",
-                           _group(post_decisions, lambda d: d["node"]), scale))
+        deals = sorted({deal_of(copy_id) for job in chosen if job["id"] in results
+                        for copy_id in job["_meta"]["copies"]})
+        print(format_table(f"POSTFLOP ({solved_flops} of {hu_flops} heads-up flops solved over {len(deals)} deals; "
+                           "bb/100 extrapolated)",
+                           _group(post_decisions, lambda d: d["node"]), scale,
+                           deals=deals, seed=args.seed))
+        print("  90% range: bootstrap over deals; top deal: share of the spot's loss from its costliest deal")
         if flop_cuts:
             print("flop walks:", dict(flop_cuts))
     print()
@@ -702,6 +754,9 @@ def main(argv: List[str] | None = None) -> None:
             print(f"{label:<9} {s['n']:>6} decisions  in solver mix {s['in_solver_mix']:.0%}  "
                   f"mistakes {s['mistake_rate']:.0%}  mean loss {s['mean_loss_bb']:.3f} bb  "
                   f"= {100 * s['total_loss_bb'] / max(1, per):.1f} bb/100")
+            if label == "postflop":
+                low, high, _ = deal_spread(decisions, deals, per, args.seed)
+                print(f"{'':<9} 90% range over deals {low:.1f}-{high:.1f} bb/100")
     worst = sorted((d for d in pre_decisions + post_decisions if isinstance(d.get("loss"), (int, float))),
                    key=lambda d: -d["loss"])[:15]
     if worst:
