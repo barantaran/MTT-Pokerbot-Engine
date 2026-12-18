@@ -74,6 +74,14 @@ class BettingConfig:
     # merged range bets. 0 = any size.
     semi_bluff_min_size: float = 0.0
     bluff_prior: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    # Pure bluffs (equity under bluff_equity, not a draw) by street: their
+    # rate times bluff_rate_scale[street], at sizes up to
+    # bluff_max_size[street]. The v24 solver check (805 deals) found turn
+    # bluffs, all at pot size at a rate near 2/3, cost 80 bb in 89 spots
+    # where checking cost 3 and a third-pot bet 6: the solver checks 3/4 of
+    # those hands. Empty: no change.
+    bluff_rate_scale: Mapping[str, float] = field(default_factory=dict)
+    bluff_max_size: Mapping[str, float] = field(default_factory=dict)
     # Mixed strategies: every option (check included) whose EV is within this
     # share of the pot of the best one may be played, weighted by closeness.
     # 0 always plays the best option.
@@ -147,6 +155,12 @@ class BettingConfig:
                     raise ValueError(f"postflop_betting.flop_cbet.{texture}.sizes must be positive pot fractions")
                 table[texture] = {"sizes": sizes, "check_bonus": float(entry.get("check_bonus", 0.0))}
             values["flop_cbet"] = table
+        for key in ("bluff_rate_scale", "bluff_max_size"):
+            if key in values:
+                table = {street: float(value) for street, value in dict(values[key]).items()}
+                if set(table) - set(POSTFLOP_STREETS) or any(value < 0 for value in table.values()):
+                    raise ValueError(f"postflop_betting.{key}: streets flop/turn/river, values >= 0")
+                values[key] = table
         if "bluff_prior" in values:
             prior = {}
             for street, entry in dict(values["bluff_prior"]).items():
@@ -342,9 +356,13 @@ def choose_bet(
         book = bluff_book or {}
         counts = book.get("value") or {}
         bets = [(size, amount, ev, (counts.get(menu_of[amount], 0) + 1) * size / (1.0 + size)) for size, amount, ev in candidates[1:]]
-        if equity_now >= config.bluff_equity and config.semi_bluff_min_size > 0:  # a draw
+        pure = equity_now < config.bluff_equity
+        if not pure and config.semi_bluff_min_size > 0:  # a draw
             big = [bet for bet in bets if menu_of[bet[1]] >= config.semi_bluff_min_size - 1e-9]
             bets = big or bets
+        if pure and street in config.bluff_max_size:
+            small = [bet for bet in bets if menu_of[bet[1]] <= config.bluff_max_size[street] + 1e-9]
+            bets = small or [min(bets, key=lambda bet: bet[0])]
         roll = rng.random() * sum(weight for *_, weight in bets)
         for size, amount, ev, weight in bets:
             roll -= weight
@@ -353,6 +371,8 @@ def choose_bet(
         if best.amount > 0:  # a bluff beats checking here
             budget = sum(count * menu / (1.0 + menu) for menu, count in counts.items())
             rate = min(1.0, (budget + 1.0) / (book.get("spots", 0) + 1.0))
+            if pure and street in config.bluff_rate_scale:
+                rate *= config.bluff_rate_scale[street]
             best.bluff_spot = True
             best.options["bluff_rate"] = round(rate, 2)
             if rng.random() < rate:

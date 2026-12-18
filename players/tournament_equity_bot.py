@@ -10,7 +10,7 @@ from engine.bot_tools import (
 )
 from engine.icm import calculate_exact_icm
 from engine.player_interface import Bot
-from engine.pokerstove_equity import estimate_equity, pot_odds
+from engine.pokerstove_equity import board_strength, estimate_equity, pot_odds
 from engine.board_texture import flop_texture, strong_draw
 from engine.postflop_ev import BettingConfig, aggressor_behind, choose_bet
 from engine.range_narrowing import NarrowingConfig, keep_fraction, opponent_keeps, opponent_street_keeps
@@ -77,6 +77,7 @@ class TournamentEquityBot(Bot):
         call_mix_band=None,
         committed_spr=None,
         river_bluff_catch=None,
+        turn_fold_floor=None,
     ):
         super().__init__("TournamentEquityBot")
         # Off by default: None keeps every existing bot's estimates unchanged.
@@ -144,6 +145,13 @@ class TournamentEquityBot(Bot):
                 "weight": min(1.0, max(0.0, float(values.get("weight", 1.0)))),
                 "margin": float(values.get("margin", 0.0)),
             }
+        # Heads-up turn, facing the turn's first bet: a hand that beats at
+        # least this share of all live combos on the board never folds. The
+        # range model sometimes reads an overpair on a dry board far below
+        # the price (the opponent's learned bet rates cut their range to
+        # monsters); the v24 solver checks (JJ on 8-2-4-3, QQ on 2-2-J-8) had
+        # the solver calling every such hand, 0.3-0.4 bb/100 of loss. None: off.
+        self.turn_fold_floor = None if turn_fold_floor is None else float(turn_fold_floor)
         self.last_board_keep = 1.0
         self.use_preflop_spot_range = bool(use_preflop_spot_range)
         self.range_profile = str(range_profile or "legacy")
@@ -364,6 +372,24 @@ class TournamentEquityBot(Bot):
                 ))
 
         threshold = required_equity + call_margin
+        if (
+            self.turn_fold_floor is not None
+            and street == 4
+            and call_amount > 0
+            and active_players == 2
+            and call_equity < threshold + self.call_mix_band
+            and _raises_this_street(game_state, "turn") == 1
+        ):
+            strength = board_strength(hole_cards, board_cards)
+            if strength >= self.turn_fold_floor:
+                game_state.setdefault("_bot_tool_events", []).append({
+                    "tool": "turn_fold_floor",
+                    "strength": round(strength, 3),
+                    "equity": round(call_equity, 3),
+                    "price": round(threshold, 3),
+                })
+                if not (can_raise and equity >= raise_threshold):
+                    return ("call", 0)
         if call_amount > 0 and street >= 3 and self.call_mix_band > 0 and abs(call_equity - threshold) < self.call_mix_band:
             call_share = 0.5 + (call_equity - threshold) / (2.0 * self.call_mix_band)
             if self._decision_rng(game_state).random() >= call_share:
@@ -1078,6 +1104,7 @@ class ConfiguredTournamentEquityBot(TournamentEquityBot):
         call_mix_band=None,
         committed_spr=None,
         river_bluff_catch=None,
+        turn_fold_floor=None,
     ):
         super().__init__(
             use_preflop_spot_range=use_preflop_spot_range,
@@ -1102,6 +1129,7 @@ class ConfiguredTournamentEquityBot(TournamentEquityBot):
             call_mix_band=call_mix_band,
             committed_spr=committed_spr,
             river_bluff_catch=river_bluff_catch,
+            turn_fold_floor=turn_fold_floor,
         )
         self.name = "ConfiguredTournamentEquityBot"
 

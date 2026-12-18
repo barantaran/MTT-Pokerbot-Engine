@@ -555,3 +555,62 @@ def test_semi_bluff_min_size_keeps_draws_to_the_big_sizes():
     assert all(choice.size >= 0.9 for choice in bets if choice.amount > 0)
     air = dict(kwargs, equity=lambda keeps: 0.1)  # plain air still follows the value bets' sizes
     assert any(choose_bet(rng=random.Random(seed), **air).size < 0.5 for seed in range(40))
+
+
+def test_turn_bluff_limits_cut_the_rate_and_size_of_pure_bluffs_only():
+    import random
+    from dataclasses import replace
+
+    limited = replace(BLUFFS, bluff_rate_scale={"turn": 0.25}, bluff_max_size={"turn": 0.33})
+
+    def bluff(config, street, seed, equity_by_keep=AIR):
+        return choose_bet(
+            pot=1000, max_bet=10000, min_bet=100, current_keeps={"v": 1.0}, profiles={"v": _profile(0.25)},
+            equity=lambda keeps: equity_by_keep(keeps[0]), config=config, rng=random.Random(seed),
+            bluff_book={"spots": 0, "value": {1.0: 1000}}, street=street,
+        )
+
+    turn = [bluff(limited, "turn", seed) for seed in range(400)]
+    rate = sum(choice.amount > 0 for choice in turn) / 400
+    assert 0.15 < rate < 0.35
+    assert {choice.menu for choice in turn if choice.amount > 0} == {0.33}
+    river = [bluff(limited, "river", seed) for seed in range(50)]
+    assert all(choice.amount > 0 for choice in river)  # other streets unchanged
+    assert BettingConfig.from_mapping({"bluff_max_size": {"turn": 0.33}}).bluff_max_size == {"turn": 0.33}
+    with pytest.raises(ValueError):
+        BettingConfig.from_mapping({"bluff_rate_scale": {"preflop": 0.5}})
+
+
+def _turn_bet_state(hole, board):
+    state = _bot_state(hole, board, villain_continue=0.6)
+    state["_hand_events"].append({
+        "type": "action", "player": "v", "action": "raise", "street": "turn",
+        "amount": 600, "call_amount": 0, "pot_size": 600,
+    })
+    state["call_amount"] = 600
+    state["pot_size"] = 1200
+    state["preflop_spot_type"] = "three_bet"
+    return state
+
+
+def test_turn_fold_floor_calls_a_strong_hand_the_range_model_would_fold(monkeypatch):
+    import players.tournament_equity_bot as module
+
+    monkeypatch.setattr(module, "estimate_equity", lambda **kwargs: 0.18)
+    plain = module.ConfiguredTournamentEquityBot(turn_call_margin=0.0)
+    floored = module.ConfiguredTournamentEquityBot(turn_call_margin=0.0, turn_fold_floor=0.86)
+    overpair = lambda: _turn_bet_state(["Qh", "Qc"], ["2d", "2s", "Jc", "8d"])  # beats ~90% of combos
+    assert plain.get_action(overpair())[0] == "fold"
+    state = overpair()
+    assert floored.get_action(state)[0] == "call"
+    assert [event["tool"] for event in state["_bot_tool_events"]] == ["turn_fold_floor"]
+    weak = _turn_bet_state(["9h", "9c"], ["2d", "2s", "Jc", "Kd"])  # under two overcards
+    assert floored.get_action(weak)[0] == "fold"
+
+
+def test_board_strength_counts_combos_beaten():
+    from engine.pokerstove_equity import board_strength
+
+    assert board_strength(["Qh", "Qc"], ["2d", "2s", "Jc", "8d"]) == pytest.approx(0.896, abs=0.001)
+    assert board_strength(["2h", "3c"], ["Ad", "Ks", "Jc", "8d"]) < 0.05
+    assert board_strength([Card.new("Ah"), Card.new("Ac")], [Card.new(c) for c in ["Ad", "Ks", "Jc"]]) > 0.98  # top set: only QT straights, KK and JJ beat it

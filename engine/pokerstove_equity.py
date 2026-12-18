@@ -945,3 +945,37 @@ def pot_odds(call_amount, pot_size):
     if call_amount <= 0:
         return 0.0
     return call_amount / float(pot_size + call_amount)
+
+
+def board_strength(hole_cards, board_cards):
+    """Share of all other live two-card combos that ``hole_cards`` beats on
+    ``board_cards`` right now (ties count half). Cards as treys ints or
+    strings like "Ah"."""
+    def as_int(card):
+        return Card.new(card) if isinstance(card, str) else int(card)
+
+    hole = [as_int(card) for card in hole_cards]
+    board = [as_int(card) for card in board_cards]
+    if len(hole) != 2 or len(board) < 3:
+        return 0.0
+    evaluator = _board_strength_evaluator()
+    mine = evaluator.evaluate(hole, board)
+    used = set(hole) | set(board)
+    rest = [Card.new(rank + suit) for rank in "23456789TJQKA" for suit in "cdhs"]
+    rest = [card for card in rest if card not in used]
+    beaten = total = 0.0
+    for first, second in itertools.combinations(rest, 2):
+        value = evaluator.evaluate([first, second], board)
+        total += 1
+        if value > mine:
+            beaten += 1
+        elif value == mine:
+            beaten += 0.5
+    return beaten / total if total else 0.0
+
+
+@lru_cache(maxsize=1)
+def _board_strength_evaluator():
+    from treys import Evaluator
+
+    return Evaluator()
