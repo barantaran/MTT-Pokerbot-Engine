@@ -104,3 +104,30 @@ class DefendByEvTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PerSeatRaiseMarginTests(unittest.TestCase):
+    def test_a_big_blind_margin_turns_close_reraises_into_calls_there_only(self):
+        spec = json.loads((CONFIGS / f"{BASE}_defendev.json").read_text())
+        spec["name"] = spec["name"] + "_bbmargin"
+        for tool in spec["params"]["tools"]:
+            if tool["type"] == "facing_open_defend":
+                tool["raise_over_call_bb_by_position"] = {"BB": 5.0}
+        bots, _ = build_configurable_bots({}, {}, extra_specs=[spec])
+        margin = bots[0]
+        plain = bot(f"{BASE}_defendev")
+        self.assertEqual(plain.get_action(state("7s7d", **BB_VS_BTN))[0], "raise")
+        self.assertEqual(margin.get_action(state("7s7d", **BB_VS_BTN))[0], "call")
+        self.assertEqual(margin.get_action(state("TsTd", **CO_VS_UTG))[0], "raise")
+
+    def test_value_hands_keep_reraising_above_the_equity_cutoff(self):
+        spec = json.loads((CONFIGS / f"{BASE}_defendev.json").read_text())
+        spec["name"] = spec["name"] + "_bbcutoff"
+        for tool in spec["params"]["tools"]:
+            if tool["type"] == "facing_open_defend":
+                tool["raise_over_call_bb_by_position"] = {"BB": 5.0}
+                tool["position_margin_below_equity"] = 0.55
+        bots, _ = build_configurable_bots({}, {}, extra_specs=[spec])
+        cutoff = bots[0]
+        self.assertEqual(cutoff.get_action(state("7s7d", **BB_VS_BTN))[0], "call")
+        self.assertEqual(cutoff.get_action(state("AsKd", **BB_VS_BTN))[0], "raise")

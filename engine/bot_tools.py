@@ -1228,6 +1228,8 @@ class FacingOpenDefendTool:
         pair_realization: float = 0.0,
         connector_realization: float = 0.0,
         raise_over_call_bb: float = 0.0,
+        raise_over_call_bb_by_position: Mapping[str, float] | None = None,
+        position_margin_below_equity: float | None = None,
         suited_bluffs_only: bool = False,
     ):
         self.priority = int(priority)
@@ -1254,6 +1256,19 @@ class FacingOpenDefendTool:
             suited=float(suited_realization), pair=float(pair_realization), connector=float(connector_realization)
         )
         self.raise_over_call_bb = max(0.0, float(raise_over_call_bb))
+        # Per-seat margin in place of raise_over_call_bb, e.g. {"BB": 3.0}:
+        # the big blind closes the action and calls cheaply, so a 3-bet there
+        # has to beat a call by more than from the small blind or the button.
+        self.raise_over_call_bb_by_position = {
+            str(k): max(0.0, float(v)) for k, v in (raise_over_call_bb_by_position or {}).items()
+        }
+        # With a value here the per-seat margin applies only to hands whose
+        # equity against the opener's continuing range is below it: value
+        # hands (aces to tens, ace-king) keep re-raising, close re-raises with
+        # small pairs and weak aces become calls.
+        self.position_margin_below_equity = (
+            None if position_margin_below_equity is None else float(position_margin_below_equity)
+        )
         self.suited_bluffs_only = bool(suited_bluffs_only)
         self.value_equity = float(value_equity)
         self.realization_in_position = float(realization_in_position)
@@ -1340,6 +1355,15 @@ class FacingOpenDefendTool:
             }
         )
 
+    def _raise_margin_bb(self, position: str, continue_equity: float | None) -> float:
+        margin = self.raise_over_call_bb_by_position.get(position)
+        if margin is None:
+            return self.raise_over_call_bb
+        cutoff = self.position_margin_below_equity
+        if cutoff is not None and continue_equity is not None and continue_equity >= cutoff:
+            return self.raise_over_call_bb
+        return margin
+
     def _reraise_by(self, context: DecisionContext, posted: int, in_position: bool) -> int:
         open_to = context.call_amount + posted
         multiple = self.reraise_multiple_in_position if in_position else self.reraise_multiple_out_of_position
@@ -1385,6 +1409,7 @@ class FacingOpenDefendTool:
 
         raise_ev = None
         raise_by = 0
+        continue_equity = None
         if can_raise:
             raise_by = self._reraise_by(context, posted, in_position)
             invested = float(context.call_amount + raise_by)
@@ -1427,7 +1452,7 @@ class FacingOpenDefendTool:
         if (
             raise_ev is not None
             and raise_ev >= self.min_raise_ev_bb * big_blind
-            and raise_ev > call_ev + self.raise_over_call_bb * big_blind
+            and raise_ev > call_ev + self._raise_margin_bb(context.position, continue_equity) * big_blind
             and bluff_ok
         ):
             return "raise", raise_by, detail
