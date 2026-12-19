@@ -46,6 +46,13 @@ class BettingConfig:
     big_size: float = 0.9
     big_size_min_equity: float = 0.70
     big_size_station_continue: float = 0.85
+    # Sizes by street, replacing ``sizes`` there (flop c-bets keep flop_cbet):
+    # {"turn": [...], "river": [...]}, e.g. to add overbets late. Empty: sizes.
+    street_sizes: Mapping[str, Tuple[float, ...]] = field(default_factory=dict)
+    # Bets above the pot (overbets) are polar: a hand that is not bluffing
+    # needs at least this equity against the current ranges to consider one.
+    # None: big_size_min_equity, as for pot-sized bets.
+    overbet_min_equity: Optional[float] = None
     # Bluffs: hands with less equity than bluff_equity (0 = off) do not pick
     # their own size. Picked per hand, every bluff goes to the biggest size
     # it may use (the most folds), so each size says whether the bet is a
@@ -155,6 +162,14 @@ class BettingConfig:
                     raise ValueError(f"postflop_betting.flop_cbet.{texture}.sizes must be positive pot fractions")
                 table[texture] = {"sizes": sizes, "check_bonus": float(entry.get("check_bonus", 0.0))}
             values["flop_cbet"] = table
+        if "street_sizes" in values:
+            table = {}
+            for street, sizes in dict(values["street_sizes"]).items():
+                sizes = tuple(float(size) for size in sizes)
+                if street not in POSTFLOP_STREETS or not sizes or min(sizes) <= 0:
+                    raise ValueError("postflop_betting.street_sizes: streets flop/turn/river, positive pot fractions")
+                table[street] = sizes
+            values["street_sizes"] = table
         for key in ("bluff_rate_scale", "bluff_max_size"):
             if key in values:
                 table = {street: float(value) for street, value in dict(values[key]).items()}
@@ -302,14 +317,14 @@ def choose_bet(
         profiles = {name: street_profile(profiles.get(name), street, config.street_prior) for name in names}
     now = tuple(current_keeps[name] for name in names)
     equity_now = equity(now)
-    sizes = config.sizes
+    sizes = config.street_sizes.get(street, config.sizes) if street else config.sizes
     check_ev = equity_now * pot * config.check_realization
     texture = config.flop_cbet.get(cbet_texture) if cbet_texture else None
     if texture:
         scale = check_bonus_scale(names, profiles, config)
         # Against a clearly atypical player (bonus mostly faded) the texture's
         # narrow menu gives way to the full one: a station pays bigger bets.
-        sizes = texture["sizes"] if scale >= 0.5 else tuple(sorted(set(texture["sizes"]) | set(config.sizes)))
+        sizes = texture["sizes"] if scale >= 0.5 else tuple(sorted(set(texture["sizes"]) | set(sizes)))
         check_ev += texture["check_bonus"] * scale * pot
     best = BetChoice(0.0, 0, check_ev, check_ev, {"check": round(check_ev, 1)}, equity_now)
     if texture:
@@ -335,6 +350,14 @@ def choose_bet(
             size >= config.big_size
             and not bluffing
             and equity_now < config.big_size_min_equity
+            and min(continues) < config.big_size_station_continue
+        ):
+            continue
+        if (
+            size > 1.0 + 1e-9
+            and not bluffing
+            and config.overbet_min_equity is not None
+            and equity_now < config.overbet_min_equity
             and min(continues) < config.big_size_station_continue
         ):
             continue

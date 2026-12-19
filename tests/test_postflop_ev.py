@@ -614,3 +614,23 @@ def test_board_strength_counts_combos_beaten():
     assert board_strength(["Qh", "Qc"], ["2d", "2s", "Jc", "8d"]) == pytest.approx(0.896, abs=0.001)
     assert board_strength(["2h", "3c"], ["Ad", "Ks", "Jc", "8d"]) < 0.05
     assert board_strength([Card.new("Ah"), Card.new("Ac")], [Card.new(c) for c in ["Ad", "Ks", "Jc"]]) > 0.98  # top set: only QT straights, KK and JJ beat it
+
+
+def test_street_sizes_add_overbets_on_that_street_only():
+    config = BettingConfig.from_mapping({"street_sizes": {"river": [0.33, 0.66, 1.0, 2.0]}})
+    nuts = lambda keep: 0.99
+    kw = dict(pot=1000, max_bet=10000, min_bet=100, current_keeps={"v": 1.0},
+              profiles={"v": _profile(1.0)}, equity=nuts, config=config)
+    assert choose_bet(street="river", **kw).size == pytest.approx(2.0)  # a station pays the overbet
+    assert choose_bet(street="turn", **kw).size == pytest.approx(1.0)
+    with pytest.raises(ValueError):
+        BettingConfig.from_mapping({"street_sizes": {"preflop": [1.0]}})
+
+
+def test_overbets_need_overbet_min_equity_unless_a_station_calls():
+    config = BettingConfig.from_mapping({"street_sizes": {"river": [0.33, 0.66, 1.0, 2.0]}, "overbet_min_equity": 0.9})
+    strong = lambda keep: 0.8
+    kw = dict(pot=1000, max_bet=10000, min_bet=100, current_keeps={"v": 1.0}, equity=strong, config=config, street="river")
+    assert choose_bet(profiles={"v": _profile(0.6)}, **kw).size <= 1.0
+    assert "2.00" not in choose_bet(profiles={"v": _profile(0.6)}, **kw).options
+    assert choose_bet(profiles={"v": _profile(1.0)}, **kw).size == pytest.approx(2.0)
