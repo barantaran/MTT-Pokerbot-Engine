@@ -122,6 +122,14 @@ def _spot(row: Mapping[str, Any], seek: bool) -> str:
             flags.append(f'<span class="note">limper modelled: {html.escape(review["model"])}</span>')
         elif review.get("approx"):
             flags.append(f'<span class="note">approximate: {html.escape(review["approx"])}</span>')
+    if review.get("status") == "skipped" and review.get("taken"):
+        flags.append(f'you: <b>{html.escape(_taken(review))}</b>')
+    bot = review.get("bot")
+    if bot and bot.get("action"):
+        text = f'bot {html.escape(bot.get("name") or "")}: <b>{html.escape(bot["action"])}</b>'
+        if (bot.get("loss_bb") or 0.0) >= LOSS_SHOWN:
+            text += f' <span class="loss">−{bot["loss_bb"]:.2f} bb</span>'
+        flags.append(text)
     return (f'<div class="{cls}"><div class="head">{when}<span class="street">{street}</span>{where}</div>'
             f'{body}<div class="flags">{" · ".join(flags)}</div></div>')
 
@@ -146,6 +154,10 @@ def _summary(rows: List[Mapping[str, Any]]) -> str:
     tiles = [("spots", str(len(rows))), ("preflop answered", f"{ok(pre)}/{len(pre)}"),
              ("postflop solved", f"{ok(post)}/{len(post)}"), ("your action read", str(len(graded))),
              ("solver plays &lt;5%", str(rare)), ("bb given up", f"{lost:.2f}")]
+    bots = [r for r in rows if (r["review"].get("bot") or {}).get("taken_label")]
+    if bots:
+        bot_lost = sum(r["review"]["bot"].get("loss_bb") or 0.0 for r in bots)
+        tiles.append((f"bb the bot gives up ({len(bots)} spots)", f"{bot_lost:.2f}"))
     out = "".join(f'<div class="tile"><b>{v}</b><span>{k}</span></div>' for k, v in tiles)
     worst = sorted((r for r in graded if (r["review"].get("loss_bb") or 0) >= LOSS_SHOWN),
                    key=lambda r: -r["review"]["loss_bb"])[:5]

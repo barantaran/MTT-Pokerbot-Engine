@@ -251,6 +251,7 @@ def format_row(row: Mapping[str, Any]) -> str:
         note = f"  ~approx: {review['approx']}" if review.get("approx") else ""
         if review.get("unsettled"):
             did += "  ?solver unsettled here: its EVs and mix disagree"
+        did += bot_note(review)
         return f"{where}  -> {review['recommend']}{' (mixed)' if review['mixed'] else ''}  |  {mix}{did}{note}"
     if review["status"] != "ok":
         return f"{head} pre   {review['why']}"
@@ -267,6 +268,7 @@ def format_row(row: Mapping[str, Any]) -> str:
         note = f"  you: {review['taken']['a']}" + note
     if review.get("unsettled"):
         note += "  ?solver unsettled here: its EVs and mix disagree"
+    note += bot_note(review)
     return f"{head} pre   [{describe_line(review['line'])}]  -> {review['recommend']}{' (mixed)' if review['mixed'] else ''}  |  {mix}{note}"
 
 
@@ -738,7 +740,15 @@ def main(argv: List[str] | None = None) -> None:
     parser.add_argument("--out", help="write the reviews as JSONL here")
     parser.add_argument("--html", help="write a report page here")
     parser.add_argument("--videos", help="folder with the recording, to embed it in the report page")
+    parser.add_argument("--bot", help="also show this engine bot's decision at each spot, e.g. conf_cash_reg_v30")
+    parser.add_argument("--bot-only", action="store_true",
+                        help="no solver: only the --bot decisions, in seconds (no GTOpen server needed)")
     args = parser.parse_args(argv)
+    refuse_unfinished(Path(args.decisions))
+    if args.bot_only:
+        if not args.bot:
+            raise SystemExit("--bot-only needs --bot")
+        return bot_only(args)
 
     server = Server(args.server)
     games = Games(server, args.preflop_save)
@@ -770,6 +780,8 @@ def main(argv: List[str] | None = None) -> None:
         if review.get("status") == "ok" and not review.get("taken") and frames:
             review["taken"] = read_taken(frames, row)
         grade(review)
+    if args.bot:
+        bot_review(rows, args.bot)
     for row in rows:
         print(format_row(row))
     pre = [r for r in rows if r["street"] == "preflop"]
@@ -810,6 +822,134 @@ def main(argv: List[str] | None = None) -> None:
             video = Path(args.videos) / frames[0]["video"]
         review_report.write(args.html, report, f"Session review · {Path(args.decisions).name.split('.')[0]}", video)
         print(f"report page: {args.html}")
+
+
+# ------------------------------------------------------------------ bot --
+
+FINISHED_AFTER_S = 120
+
+
+def refuse_unfinished(path: Path) -> None:
+    """Review reads a finished recording: a decisions file still being
+    written (changed in the last two minutes) is refused."""
+
+    import time
+
+    if not path.exists():
+        raise SystemExit(f"no file {path}")
+    age = time.time() - path.stat().st_mtime
+    if age < FINISHED_AFTER_S:
+        raise SystemExit(f"{path.name} changed {age:.0f} s ago: review runs on a finished session only; "
+                         f"try again in {FINISHED_AFTER_S - age:.0f} s")
+
+
+def bot_only(args: argparse.Namespace) -> None:
+    rows = []
+    with open(args.decisions, encoding="utf-8") as handle:
+        for line in handle:
+            row = json.loads(line)
+            row["street"] = _street(row["spot_state"])
+            row["review"] = {"status": "skipped", "why": "no solver (--bot-only)"}
+            rows.append(row)
+    bot_review(rows, args.bot)
+    frames_path = Path(args.decisions.replace(".decisions.jsonl", ".jsonl"))
+    frames = []
+    if frames_path.exists() and frames_path != Path(args.decisions):
+        with open(frames_path, encoding="utf-8") as handle:
+            frames = [json.loads(line) for line in handle]
+        find_hero_keys(frames)
+    answered = 0
+    for row in rows:
+        spot = row["spot_state"]
+        hero = spot["hero"]
+        taken = read_taken(frames, row) if frames else None
+        if taken:
+            row["review"]["taken"] = taken
+        bot = row["review"]["bot"]
+        answered += "action" in bot
+        board = "".join(spot.get("board") or [])
+        you = "" if not taken else f"  you: {taken['a']}" + (
+            f" {taken['to']:g}" if taken["a"] in ("bet", "raise") and taken.get("to") else "")
+        print(f"{int(row['t_start']) // 60:2d}:{int(row['t_start']) % 60:02d}  {hero['position']:<3} "
+              f"{''.join(hero.get('hole_cards') or ['??']):<5} {row['street']:<7} {board:<11} "
+              f"pot {spot.get('pot_bb')} call {spot.get('call_amount_bb')}{you}{bot_note(row['review'])}")
+    print(f"\n{len(rows)} hero decisions, {answered} answered by {args.bot}")
+    for index, hand in enumerate(group_hands(rows)):
+        for row in hand:
+            row["hand"] = index
+    report = [report_row(row) for row in rows]
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as handle:
+            for row in report:
+                handle.write(json.dumps(row) + "\n")
+    if args.html:
+        video = Path(args.videos) / frames[0]["video"] if frames and args.videos else None
+        review_report.write(args.html, report, f"Bot review · {Path(args.decisions).name.split('.')[0]}", video)
+        print(f"report page: {args.html}")
+
+
+def bot_config_path(name: str) -> Path:
+    path = Path(name)
+    if path.suffix == ".json" and path.exists():
+        return path
+    path = Path(__file__).resolve().parents[1] / "bot_configs" / f"{name}.json"
+    if not path.exists():
+        raise SystemExit(f"no bot config {path}")
+    return path
+
+
+def bot_review(rows: List[Dict[str, Any]], name: str) -> None:
+    """Ask an engine bot for its decision at each recorded spot, through the
+    recognizer's bot bridge, and grade it against the solver like the hero's
+    action: ``review["bot"]``."""
+
+    import sys
+
+    repo = Path(__file__).resolve().parents[2]
+    if str(repo) not in sys.path:
+        sys.path.insert(0, str(repo))
+    try:
+        from recognition.recognizer import bot_bridge
+    except ImportError as exc:
+        raise SystemExit(f"--bot needs the recognition package next to the engine (poker-ai repo): {exc}")
+
+    config = bot_config_path(name)
+    for row in rows:
+        spot = row["spot_state"]
+        review = row["review"]
+        try:
+            decision = bot_bridge.decide_with_engine_bot(spot, config_path=config, review=True)
+        except bot_bridge.IncompleteSpot as exc:
+            review["bot"] = {"why": str(exc)}
+            continue
+        except Exception as exc:  # a misread spot the engine cannot take
+            review["bot"] = {"why": f"bot error: {exc}"}
+            continue
+        label = decision["action_label"]
+        call = float(spot.get("call_amount_bb") or 0.0)
+        kind = {"Check": "check", "Call": "call", "Fold": "fold"}.get(label, "bet" if call <= 0 else "raise")
+        taken = {"a": kind, "to": decision["raise_to_bb"]}
+        text = label if decision["raise_to_bb"] is None else f"{label} {decision['raise_to_bb']:g}"
+        out = {"name": decision["bot"], "action": text, "equity": bot_bridge.decision_equity(decision)}
+        if review.get("status") == "ok":
+            graded = {"status": "ok", "actions": review["actions"], "taken": taken}
+            grade(graded)
+            for key in ("taken_label", "taken_freq", "loss_bb", "unsettled"):
+                if key in graded:
+                    out[key] = graded[key]
+        review["bot"] = out
+
+
+def bot_note(review: Mapping[str, Any]) -> str:
+    bot = review.get("bot")
+    if not bot:
+        return ""
+    if "action" not in bot:
+        return f"  bot: - ({bot.get('why')})"
+    note = f"  bot: {bot['action']}"
+    if bot.get("loss_bb", 0) >= 0.05:
+        note += f" (-{bot['loss_bb']:.2f})"
+    return note
 
 
 def report_row(row: Mapping[str, Any]) -> Dict[str, Any]:

@@ -93,3 +93,49 @@ def test_fold_read_from_the_next_hand_and_not_from_its_fold():
     assert taken["a"] == "fold"
     frames[1] = _frame(30.0, ["7s", "5s"], 108.0, TABLE_A, position="BTN")
     assert spot_review.read_taken(frames, _decision(["Ad", "Ts"], 106.5, 1.0, TABLE_A))["a"] == "raise"
+
+
+def _bot_spot():
+    return {
+        "source_frame": "x", "site": "pokerok", "board": [], "board_card_count": 0,
+        "pot_bb": 1.5, "call_amount_bb": 1.0, "dealer_seat_index": 3,
+        "hero": {"seat_index": 0, "position": "UTG", "hole_cards": ["As", "Ah"],
+                 "stack_bb": 100.0, "current_bet_bb": 0.0, "status": "active"},
+        "players": [
+            {"seat_index": i, "name": f"p{i}", "stack_bb": 100.0, "status": "active", "position": pos,
+             "current_bet_bb": {"SB": 0.5, "BB": 1.0}.get(pos)}
+            for i, pos in enumerate(["UTG", "HJ", "CO", "BTN", "SB", "BB"])
+        ],
+    }
+
+
+def test_bot_review_grades_the_bot_against_the_solver():
+    from engine import spot_review
+
+    actions = [{"label": "Fold", "kind": "fold", "freq": 0.0, "ev_bb": 0.0},
+               {"label": "Raise 2.5", "kind": "raise", "to": 2.5, "freq": 1.0, "ev_bb": 1.2}]
+    rows = [{"t_start": 0, "street": "preflop", "spot_state": _bot_spot(),
+             "review": {"status": "ok", "actions": actions}}]
+    spot_review.bot_review(rows, "conf_cash_reg_v30")
+    bot = rows[0]["review"]["bot"]
+    assert bot["name"] == "conf_cash_reg_v30"
+    assert bot["action"].startswith(("Raise", "Allin"))
+    assert bot["taken_label"] == "Raise 2.5" and bot["loss_bb"] == 0.0
+    assert "bot: Raise" in spot_review.bot_note(rows[0]["review"])
+
+
+def test_review_refuses_a_file_still_being_written(tmp_path):
+    import os
+    import time
+
+    import pytest
+
+    from engine import spot_review
+
+    path = tmp_path / "s.decisions.jsonl"
+    path.write_text("")
+    with pytest.raises(SystemExit, match="finished session only"):
+        spot_review.refuse_unfinished(path)
+    old = time.time() - 600
+    os.utime(path, (old, old))
+    spot_review.refuse_unfinished(path)
