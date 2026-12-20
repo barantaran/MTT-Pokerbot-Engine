@@ -1,0 +1,293 @@
+{
+  "name": "conf_cash_reg_v32",
+  "type": "configured_tournament_equity",
+  "population": "cash_reg_v32",
+  "include_tool_set_in_name": false,
+  "params": {
+    "use_preflop_spot_range": true,
+    "range_profile": "player",
+    "player_range_sample_config": {
+      "tight_start_hands": 5,
+      "tight_full_hands": 25,
+      "loose_start_hands": 25,
+      "loose_full_hands": 75,
+      "pressure_start_hands": 40,
+      "pressure_full_hands": 120,
+      "tight_multiplier": 1.1,
+      "loose_multiplier": 0.8,
+      "late_loose_multiplier": 0.65,
+      "bubble_loose_multiplier": 0.45
+    },
+    "tools": [
+      {
+        "type": "facing_reraise",
+        "priority": 24,
+        "suited_realization": 0.08,
+        "pair_realization": 0.08,
+        "connector_realization": 0.04,
+        "realization_in_position": 1.0,
+        "width_scale": {
+          "SB vs BB": 1.8,
+          "BTN vs SB": 1.3,
+          "BTN vs BB": 1.3
+        }
+      },
+      {
+        "type": "first_in_open_chart",
+        "priority": 25,
+        "jam_below_bb": 12.0,
+        "pressure_per_seat": 0.25,
+        "charts": {
+          "8": "66+, ATs+, A5s, A4s, KTs+, QTs+, JTs, T9s, 98s, AJo+, KQo",
+          "7": "55+, A9s+, A5s, A4s, A3s, KTs+, QTs+, JTs, T9s, 98s, 87s, AJo+, KQo",
+          "6": "44+, A8s+, A5s, A4s, A3s, A2s, K9s+, QTs+, J9s+, T9s, 98s, 87s, ATo+, KQo",
+          "5": "33+, A2s+, K9s+, Q9s+, J9s+, T9s, 98s, 87s, 76s, ATo+, KJo+",
+          "4": "22+, A2s+, K8s+, Q9s+, J9s+, T8s+, 98s, 87s, 76s, 65s, ATo+, KTo+, QJo",
+          "3": "22+, A2s+, K5s+, Q8s+, J8s+, T8s+, 97s+, 86s+, 76s, 65s, 54s, A8o+, K9o+, QTo+, JTo",
+          "2": "22+, A2s+, K2s+, Q4s+, J6s+, T6s+, 96s+, 85s+, 75s+, 64s+, 54s, 43s, A2o+, K8o+, Q9o+, J9o+, T8o+, 98o",
+          "1": "AA, AKo, AKs, AQo, AQs, AJo, AJs, ATo, ATs, A9o, A9s, A8o, A8s, A7o, A7s, A6o, A6s, A5o, A5s, A4o, A4s, A3o, A3s, A2s, KK, KQo, KQs, KJo, KJs, KTo, KTs, K9o, K9s, K8o, K8s, K7o, K7s, K6o, K6s, K5s, K4s, K3s, K2s, QQ, QJo, QJs, QTo, QTs, Q9o, Q9s, Q8o, Q8s, Q7s, Q6s, Q5s, Q4s, Q3s, Q2s, JJ, JTo, JTs, J9o, J9s, J8o, J8s, J7s, J6s, J5s, J4s, TT, T9o, T9s, T8o, T8s, T7s, T6s, T5s, 99, 98o, 98s, 97s, 96s, 95s, 88, 87o, 87s, 86s, 85s, 77, 76s, 75s, 74s, 66, 65s, 64s, 55, 54s, 53s, 44, 33, 22"
+        }
+      },
+      {
+        "type": "facing_open_defend",
+        "priority": 26,
+        "raise_by_ev": true,
+        "suited_realization": 0.13,
+        "pair_realization": 0.13,
+        "connector_realization": 0.09,
+        "raise_over_call_bb_by_position": {
+          "BB": 3.0
+        },
+        "position_margin_below_equity": 0.5,
+        "realization_out_of_position": 0.8,
+        "three_bet_charts": {
+          "BB": {
+            "1": "AKo, AKs, QQ, KK, AQo, AA, TT, AQs, JJ, KQs, AJs, KJs, QJs, 65s, ATs, 54s, KTs, QTs, KQo, A5s, 98s, 99, A3s, 76s, A2s, JTs, A4s, 66, T8s, T7o, 88, T9s, 77, 96o, 97s, J7o, AJo, 87s, Q5o, 64s, Q7o, K7s, K7o, K9s",
+            "2": "JJ, QQ, KK, AKs, AA, AKo, AQs, T9s, A5s, K8s, JTs, KQs, KJs, 88, A6s, QTs, TT, AJs, Q8s, J8s, A3s, T7s, 65s, 76s, 77, T8s, 99, Q9s, QJs",
+            "3": "KK, AKs, AA, QQ, JTs, AQs, QTs, AKo, JJ, A7s, J8s, KQs, Q9s, QJs, T9s, TT, A8s, 77, 99, KTs, KJs, K9s, A9s",
+            "4": "KK, AA, AKs, QQ, QJs, JTs, QTs, KTs, A8s, AQs, AKo, JJ, TT, KJs, KQs, ATs",
+            "5": "KK, AA, AKs, QQ, QJs, KJs, ATs, JTs, QTs, JJ, KQs, AKo, KTs, A8s, TT"
+          }
+        }
+      },
+      {
+        "type": "limped_pot",
+        "priority": 27,
+        "raise_by_ev": true,
+        "min_raise_ev_bb": 0.5
+      },
+      {
+        "type": "preflop_reraise_tightness",
+        "priority": 30,
+        "tightness": 0.08
+      },
+      {
+        "type": "button_steal",
+        "priority": 40,
+        "sample_quality_min": 0.5,
+        "max_vpip": 0.3,
+        "max_pfr": 0.16,
+        "max_three_bet_rate": 0.08,
+        "base_discount": 0.018,
+        "tightness_multiplier": 0.12,
+        "max_discount": 0.04,
+        "requires_table_sample": true
+      },
+      {
+        "type": "bluff_pressure",
+        "priority": 46,
+        "mode": "force_raise",
+        "sample_quality_min": 0.35,
+        "min_fold_equity": 0.44,
+        "min_equity": 0.32,
+        "max_equity": 0.62,
+        "max_threshold_gap": 0.28,
+        "max_payout_pressure": 0.7,
+        "min_stack_bb": 6.0,
+        "max_active_players": 2,
+        "avoid_low_spr": true,
+        "min_spr": 1.35,
+        "allowed_streets": [
+          5
+        ],
+        "river_size_min": 0.75,
+        "river_size_max": 1.0,
+        "max_stack_fraction": 0.75,
+        "required_fold_equity_safety_margin": 0.08,
+        "equity_fold_equity_credit": 0.08,
+        "max_equity_fold_equity_credit": 0.06,
+        "threshold_discount": 0.1,
+        "max_threshold_discount": 0.16,
+        "require_position_or_initiative": false,
+        "require_river_scare_card": true,
+        "min_ev_edge_pot_fraction": 0.0
+      }
+    ],
+    "postflop_narrowing": {
+      "river_bluff_scale": 1.0,
+      "street_prior": 30,
+      "continue_types": [
+        0.4,
+        0.95
+      ],
+      "bet_types": [
+        0.1,
+        0.8
+      ],
+      "type_weight": 0.02,
+      "by_street": true,
+      "turn_bluff_scale": 0.25
+    },
+    "postflop_betting": {
+      "mix_band_pot": 0.03,
+      "flop_cbet": {
+        "high_dry": {
+          "sizes": [
+            0.33,
+            1.25
+          ],
+          "check_bonus": 0.08
+        },
+        "paired": {
+          "sizes": [
+            0.33
+          ],
+          "check_bonus": 0.075
+        },
+        "ace_high": {
+          "sizes": [
+            0.33,
+            0.75,
+            1.25
+          ],
+          "check_bonus": 0.17
+        },
+        "monotone": {
+          "sizes": [
+            0.33
+          ],
+          "check_bonus": 0.08
+        },
+        "low_wet": {
+          "sizes": [
+            0.33,
+            0.75,
+            1.25
+          ],
+          "check_bonus": 0.205
+        },
+        "3bet:high_dry": {
+          "sizes": [
+            0.33,
+            0.75
+          ]
+        },
+        "3bet:paired": {
+          "sizes": [
+            0.33,
+            0.75
+          ]
+        },
+        "3bet:ace_high": {
+          "sizes": [
+            0.33,
+            0.75
+          ]
+        },
+        "3bet:low_wet": {
+          "sizes": [
+            0.33,
+            0.75
+          ]
+        },
+        "3bet:monotone": {
+          "sizes": [
+            0.33,
+            0.75
+          ],
+          "check_bonus": 0.1
+        }
+      },
+      "cbet_bonus_fade": 0.3,
+      "street_prior": 30,
+      "continue_types": [
+        0.3,
+        0.95
+      ],
+      "type_weight": 0.02,
+      "lead_min_equity": 1.0,
+      "by_street": true,
+      "bluff_equity": 0.2,
+      "bluff_prior": {
+        "flop": {
+          "spots": 34,
+          "value": {
+            "0.33": 81,
+            "0.66": 10,
+            "0.75": 52,
+            "1.0": 4,
+            "1.25": 36
+          }
+        },
+        "turn": {
+          "spots": 87,
+          "value": {
+            "0.33": 62,
+            "0.66": 55,
+            "1.0": 36
+          }
+        },
+        "river": {
+          "spots": 49,
+          "value": {
+            "0.33": 46,
+            "0.66": 20,
+            "1.0": 18
+          }
+        }
+      },
+      "semi_bluff_draws": true,
+      "semi_bluff_min_size": 0.9,
+      "bluff_rate_scale": {
+        "turn": 0.35
+      },
+      "bluff_max_size": {
+        "turn": 0.33
+      },
+      "street_sizes": {
+        "turn": [
+          0.33,
+          0.66,
+          1.0,
+          1.5
+        ],
+        "river": [
+          0.33,
+          0.66,
+          1.0,
+          1.5,
+          2.0
+        ]
+      },
+      "overbet_min_equity": 0.85
+    },
+    "river_call_margin": 0.0,
+    "turn_call_margin": -0.02,
+    "flop_call_margin": -0.02,
+    "close_spot_iterations": 600,
+    "call_mix_band": 0.03,
+    "committed_spr": 1.5,
+    "flop_raise_threshold_add": 0.05,
+    "flop_bluff_raise": {
+      "min_equity": 0.2,
+      "max_equity": 0.4,
+      "rate": 0.03,
+      "draw_rate": 1.0
+    },
+    "range_order": "strong",
+    "river_bluff_catch": {
+      "weight": 0.5,
+      "margin": 0.16
+    }
+  }
+}

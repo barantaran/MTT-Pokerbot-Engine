@@ -1231,9 +1231,17 @@ class FacingOpenDefendTool:
         raise_over_call_bb_by_position: Mapping[str, float] | None = None,
         position_margin_below_equity: float | None = None,
         suited_bluffs_only: bool = False,
+        three_bet_charts: Mapping[str, Mapping[Any, Any]] | None = None,
     ):
         self.priority = int(priority)
         self.enabled = bool(enabled)
+        # Per hero position, e.g. {"BB": {"1": "QQ+, AKs, ...", "5": ...}}:
+        # against an open from that seat (opener_seat numbering) a chart hand
+        # re-raises and any other hand only calls or folds by EV. A solver's
+        # re-raise range is wider and more balanced than the EV model's.
+        self.three_bet_charts = {
+            str(pos): expand_charts(charts) for pos, charts in (three_bet_charts or {}).items()
+        }
         # With raise_by_ev the re-raise is chosen by EV against calling and
         # folding: everyone folds -> the pot; the opener continues with the
         # top (1 - fold) of the range -> realised equity of the bigger pot.
@@ -1448,6 +1456,14 @@ class FacingOpenDefendTool:
             "call_ev_bb": round(call_ev / big_blind, 2),
             "raise_ev_bb": None if raise_ev is None else round(raise_ev / big_blind, 2),
         }
+        chart = self.three_bet_charts.get(context.position, {}).get(seat)
+        if chart is not None:
+            detail["three_bet_chart"] = hand in chart
+            if raise_ev is not None and hand in chart:
+                return "raise", raise_by, detail
+            if call_ev > 0 or (context.call_amount >= context.stack_size and equity >= call_needs):
+                return "call", 0, detail
+            return "fold", 0, detail
         bluff_ok = not self.suited_bluffs_only or hand.endswith("s") or raise_ev is None or (raise_ev - all_fold * pot) >= 0
         if (
             raise_ev is not None

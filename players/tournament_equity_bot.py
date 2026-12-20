@@ -342,6 +342,15 @@ class TournamentEquityBot(Bot):
                     "price": round(required_equity + call_margin, 3),
                 })
 
+        # A flush draw or open-ender raises at draw_rate (default: rate) up to
+        # the value line: solvers raise draws against a flop bet far more
+        # often than weak pairs and air, which keep the plain rate.
+        bluff_draw = (
+            self.flop_bluff_raise is not None
+            and "draw_rate" in self.flop_bluff_raise
+            and street == 3
+            and strong_draw(hole_cards, board_cards)
+        )
         if (
             self.flop_bluff_raise
             and call_amount > 0
@@ -349,15 +358,17 @@ class TournamentEquityBot(Bot):
             and can_raise
             and active_players == 2
             and equity < raise_threshold
-            and self.flop_bluff_raise["min_equity"] <= equity < self.flop_bluff_raise["max_equity"]
+            and self.flop_bluff_raise["min_equity"] <= equity
+            and (bluff_draw or equity < self.flop_bluff_raise["max_equity"])
             and stack_size >= 3 * (pot_size + call_amount)
             and _raises_this_street(game_state, "flop") == 1
         ):
             rng = self._decision_rng(game_state)
             rng.random()  # the first draw is the call mix's; use the next one
-            if rng.random() < self.flop_bluff_raise["rate"]:
+            rate = self.flop_bluff_raise["draw_rate"] if bluff_draw else self.flop_bluff_raise["rate"]
+            if rng.random() < rate:
                 game_state.setdefault("_bot_tool_events", []).append(
-                    {"tool": "flop_bluff_raise", "equity": round(equity, 3)}
+                    {"tool": "flop_bluff_raise", "equity": round(equity, 3), "draw": bluff_draw}
                 )
                 return ("raise", self._raise_size(
                     street=street,
