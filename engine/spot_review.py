@@ -743,7 +743,14 @@ def main(argv: List[str] | None = None) -> None:
     parser.add_argument("--bot", help="also show this engine bot's decision at each spot, e.g. conf_cash_reg_v30")
     parser.add_argument("--bot-only", action="store_true",
                         help="no solver: only the --bot decisions, in seconds (no GTOpen server needed)")
+    parser.add_argument("--stats-format", choices=["cash", "mtt"],
+                        help="persist public observations and supply statistics to --bot")
+    parser.add_argument("--stats-db", default="~/.local/share/poker-ai/review.sqlite3")
     args = parser.parse_args(argv)
+    if args.stats_format:
+        if not args.bot or not args.decisions.endswith(".decisions.jsonl"):
+            parser.error("--stats-format requires --bot and *.decisions.jsonl")
+        refuse_unfinished(Path(args.decisions.replace(".decisions.jsonl", ".jsonl")))
     refuse_unfinished(Path(args.decisions))
     if args.bot_only:
         if not args.bot:
@@ -781,7 +788,7 @@ def main(argv: List[str] | None = None) -> None:
             review["taken"] = read_taken(frames, row)
         grade(review)
     if args.bot:
-        bot_review(rows, args.bot)
+        bot_review(rows, args.bot, args)
     for row in rows:
         print(format_row(row))
     pre = [r for r in rows if r["street"] == "preflop"]
@@ -851,7 +858,7 @@ def bot_only(args: argparse.Namespace) -> None:
             row["street"] = _street(row["spot_state"])
             row["review"] = {"status": "skipped", "why": "no solver (--bot-only)"}
             rows.append(row)
-    bot_review(rows, args.bot)
+    bot_review(rows, args.bot, args)
     frames_path = Path(args.decisions.replace(".decisions.jsonl", ".jsonl"))
     frames = []
     if frames_path.exists() and frames_path != Path(args.decisions):
@@ -898,7 +905,7 @@ def bot_config_path(name: str) -> Path:
     return path
 
 
-def bot_review(rows: List[Dict[str, Any]], name: str) -> None:
+def bot_review(rows: List[Dict[str, Any]], name: str, args=None) -> None:
     """Ask an engine bot for its decision at each recorded spot, through the
     recognizer's bot bridge, and grade it against the solver like the hero's
     action: ``review["bot"]``."""
@@ -914,6 +921,11 @@ def bot_review(rows: List[Dict[str, Any]], name: str) -> None:
         raise SystemExit(f"--bot needs the recognition package next to the engine (poker-ai repo): {exc}")
 
     config = bot_config_path(name)
+    if args and args.stats_format:
+        from recognition.recognizer.review_stats import enrich
+        path = Path(args.decisions.replace(".decisions.jsonl", ".jsonl"))
+        with path.open(encoding="utf-8") as stream:
+            enrich(rows, [json.loads(line) for line in stream], args.stats_format, args.stats_db)
     for row in rows:
         spot = row["spot_state"]
         review = row["review"]
