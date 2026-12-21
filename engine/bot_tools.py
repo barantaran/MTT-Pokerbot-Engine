@@ -12,6 +12,7 @@ from engine.open_charts import (
     chart_seat,
     combos,
     expand_charts,
+    expand_range,
     hand_key,
     open_chart_equity,
     opener_seat,
@@ -1669,9 +1670,27 @@ class FacingReraiseTool:
         pair_realization: float = 0.0,
         connector_realization: float = 0.0,
         width_scale: Optional[Mapping[str, float]] = None,
+        defend_charts: Optional[Mapping[str, Mapping[str, Any]]] = None,
+        chart_max_three_bet_bb: float = 12.0,
+        chart_max_observed_three_bet: float = 0.15,
     ):
         self.priority = int(priority)
         self.enabled = bool(enabled)
+        # 6-max "<opener> vs <3-bettor>" (UTG, HJ, CO, BTN, SB, BB) ->
+        # {"four_bet": range, "call": range}: a solver's answer to a 3-bet of
+        # normal size (to at most chart_max_three_bet_bb); any other hand
+        # folds. A re-raiser seen 3-betting chart_max_observed_three_bet or
+        # more keeps the adaptive equity line instead.
+        self.defend_charts = {
+            str(spot): {
+                key: expand_range(r if isinstance(r, str) else ", ".join(r))
+                for key, r in ranges.items()
+                if key in ("four_bet", "call")
+            }
+            for spot, ranges in (defend_charts or {}).items()
+        }
+        self.chart_max_three_bet_bb = float(chart_max_three_bet_bb)
+        self.chart_max_observed_three_bet = float(chart_max_observed_three_bet)
         # "<hero position> vs <re-raiser position>" -> factor on the 3-bet
         # range width, after the re-raiser's observed rate: that rate is over
         # all positions, and a blind 3-bets a steal far wider (solver BB vs
@@ -1721,6 +1740,28 @@ class FacingReraiseTool:
         if quality < self.sample_quality_min:
             return 0.0, 0.0
         return self.stats_weight * quality, max(0.0, min(0.30, observed))
+
+    def _defend_chart(
+        self, context: DecisionContext, game_state: Mapping[str, Any], posted: int
+    ) -> Optional[Mapping[str, frozenset]]:
+        if not self.defend_charts or context.spot_type != "three_bet":
+            return None
+        table_size = len(game_state.get("table_stacks") or ()) or 6
+        if table_size != 6:
+            return None
+        names = {"UTG_1": "HJ", "UTG_2": "CO"}
+        hero = names.get(context.position, context.position)
+        aggressor = str(game_state.get("opponent_position") or "")
+        chart = self.defend_charts.get(f"{hero} vs {names.get(aggressor, aggressor)}")
+        if chart is None:
+            return None
+        three_bet_to = (context.call_amount + posted) / float(max(1, context.big_blind))
+        if three_bet_to > self.chart_max_three_bet_bb:
+            return None
+        weight, observed = self._observed_three_bet_rate(game_state)
+        if weight > 0 and observed >= self.chart_max_observed_three_bet:
+            return None
+        return chart
 
     def _width(self, context: DecisionContext, game_state: Mapping[str, Any], facing_all_in: bool, posted: int) -> float:
         if facing_all_in:
@@ -1817,6 +1858,15 @@ class FacingReraiseTool:
             if can_raise and jam_ev > max(0.0, call_ev):
                 action, amount = "raise", context.max_raise_extra
             elif call_ev > 0:
+                action = "call"
+        elif (chart := self._defend_chart(context, game_state, posted)) is not None:
+            if hand in chart.get("four_bet", ()) and can_raise:
+                raise_to = (context.call_amount + posted) * self.reraise_multiple
+                raise_by = max(context.min_raise, int(raise_to - posted - context.call_amount))
+                if context.call_amount + raise_by > context.stack_size * 0.4:
+                    raise_by = context.max_raise_extra
+                action, amount = "raise", min(context.max_raise_extra, raise_by)
+            elif hand in chart.get("call", ()) or hand in chart.get("four_bet", ()):
                 action = "call"
         elif equity >= self.value_equity + pressure and can_raise:
             raise_to = (context.call_amount + posted) * self.reraise_multiple
