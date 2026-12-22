@@ -20,7 +20,9 @@ Every hand is written to ``<out>/``:
   --hands <out> --population hero`` and the scratch analysis scripts read it;
 - ``hands.txt`` - PokerStars-format hand histories, for a tracker or GTO Wizard;
 - ``tags.jsonl`` - the tags and notes you put on hands (the last row of a
-  hand wins); ``/export/hands.txt?tag=x`` serves the tagged hands only.
+  hand wins); ``/export/hands.txt?tag=x`` serves the tagged hands only;
+- ``grades/`` - solver grades of hands, asked for with the page's "Grade with
+  solver" button (``engine.trainer_grade``; needs the local GTOpen server).
 
 Offline practice only: it never connects to a poker site.
 """
@@ -48,6 +50,7 @@ from engine.cash_session import (
 )
 from engine.fixed_bot_mtt_evaluation import _build_bots, _expand_named_lineup, _load_bot_library
 from engine.phase22_small_mtt_engine_simulation import _engine_overrides, temporary_engine_config
+from engine.trainer_grade import Grader
 
 HERO = "Hero"
 HERO_POPULATION = "hero"
@@ -605,6 +608,10 @@ class TrainerSession:
             })
         return rows
 
+    def record(self, hand_no: int) -> Optional[Dict[str, Any]]:
+        with self.lock:
+            return next((r for r in self.records if int(r["hand_no"]) == hand_no), None)
+
     def history_text(self, hand_no: Optional[int] = None, tag: Optional[str] = None) -> str:
         with self.lock:
             records = list(self.records)
@@ -641,7 +648,7 @@ def _line_text(street: str, kind: str, data: Mapping[str, Any], aliases: Mapping
 # --------------------------------------------------------------------------- web
 
 
-def make_handler(session: TrainerSession):
+def make_handler(session: TrainerSession, grader: Optional[Grader] = None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args: Any) -> None:  # quiet
             pass
@@ -671,6 +678,11 @@ def make_handler(session: TrainerSession):
             elif url.path == "/api/hand":
                 no = int(query.get("no", 0))
                 self._json({"text": session.history_text(hand_no=no), "tags": session.tags.get(no)})
+            elif url.path == "/api/grade":
+                if grader is None:
+                    self._json({"status": "error", "message": "grading is off"})
+                else:
+                    self._json(grader.status(int(query.get("no", 0))))
             elif url.path == "/export/hands.txt":
                 name = f"hands_{query['tag']}.txt" if query.get("tag") else "hands.txt"
                 self._send(
@@ -696,6 +708,14 @@ def make_handler(session: TrainerSession):
                 self._json({"result": "ok"})
             elif path == "/api/tag":
                 self._json(session.tag(int(body["hand_no"]), body.get("tags") or [], body.get("note") or ""))
+            elif path == "/api/grade":
+                record = session.record(int(body.get("hand_no", 0)))
+                if grader is None:
+                    self._json({"status": "error", "message": "grading is off"})
+                elif record is None:
+                    self._json({"status": "error", "message": "no such finished hand"}, 404)
+                else:
+                    self._json(grader.request(record))
             elif path == "/api/quit":
                 session.stop()
                 self._json({"result": "stopped"})
@@ -726,6 +746,8 @@ def main(argv: Optional[List[str]] = None) -> None:
     parser.add_argument("--hh-big-blind", type=float, default=1.0, help="big blind in dollars in hands.txt")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--bot-delay", type=float, default=0.8, help="seconds a bot takes at least to act")
+    parser.add_argument("--solver", default="http://127.0.0.1:3737", help="GTOpen server for hand grades ('off' to hide grading)")
+    parser.add_argument("--gtopen", help="GTOpen folder, if not ~/poker-ai/GTOpen")
     args = parser.parse_args(argv)
 
     config_path = Path(args.config)
@@ -745,7 +767,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         bot_delay=args.bot_delay,
     )
     session.start()
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(session))
+    grader = None if args.solver == "off" else Grader(out, server=args.solver, gtopen=Path(args.gtopen) if args.gtopen else None)
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(session, grader))
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.25}, daemon=True).start()
     print(f"Table at http://{args.host}:{args.port}  (session folder {out})", flush=True)

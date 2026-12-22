@@ -58,6 +58,14 @@
   a { color:var(--gold); }
   .err { color:#ff8a8a; font-weight:700; }
   .muted { color:#9aa4b2; font-size:.82em; margin-top:4px; }
+  #grade { display:none; margin-top:8px; font-size:.92em; }
+  #grade table { border-collapse:collapse; width:100%; margin-top:6px; }
+  #grade td, #grade th { padding:3px 5px; border-bottom:1px solid #24352f; text-align:left; vertical-align:top; }
+  #grade th { color:var(--dim); font-weight:600; }
+  #grade tr.ok td.v { color:#7fc79a; } #grade tr.small td.v { color:var(--gold); } #grade tr.mistake td.v { color:#ef6b6b; font-weight:700; }
+  #grade tr.mistake td { background:#2a1c1c; }
+  .mc { font-weight:700; white-space:nowrap; } .mc-h { color:#ff7b7b; } .mc-d { color:#6fb3ff; } .mc-c { color:#7fdc8f; } .mc-s { color:#e8ece9; }
+  #grade .gnote { color:var(--dim); margin-top:4px; }
   #sizes { display:flex; gap:6px; align-items:center; flex-wrap:wrap; color:var(--dim); font-size:.88em; }
   #sizes button { padding:2px 10px; min-width:32px; } #sizes b { color:var(--ink); min-width:3.2em; text-align:center; }
 </style>
@@ -103,6 +111,7 @@
     </div>
     <div id="hands"></div>
     <div id="hhview"></div>
+    <div id="grade"><button id="gradebtn">Grade with solver</button> <span id="grademsg" style="color:var(--dim)"></span><div id="gradeout"></div></div>
   </div>
   <div><button id="quit">End session</button></div>
 </div>
@@ -239,8 +248,38 @@ async function loadHands() {
     const r = await api("/api/hand?no=" + el.dataset.no);
     const v = $("hhview"); v.style.display = "block"; v.textContent = r.text;
     tagFor = +el.dataset.no; loadTags(r.tags); $("handno").textContent = "#" + tagFor + " (tagging)";
+    $("grade").style.display = "block"; refreshGrade(tagFor);
   });
 }
+
+// Solver grade of the selected hand (engine/trainer_grade.py); kept in the session folder.
+let gradeTimer = null;
+const mini = c => `<span class="mc mc-${c[1]}">${c[0] === "T" ? "10" : c[0]}${SUITS[c[1]][0]}</span>`;
+const esc = t => String(t).replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
+function showGrade(no, g) {
+  clearTimeout(gradeTimer);
+  if (no !== tagFor) return;
+  const msg = $("grademsg"), out = $("gradeout"), btn = $("gradebtn");
+  btn.disabled = ["queued", "running"].includes(g.status);
+  btn.textContent = g.status === "done" ? "Graded" : "Grade with solver";
+  if (g.status === "done") btn.disabled = true;
+  out.innerHTML = "";
+  if (g.status === "none") { msg.textContent = "takes 1-3 minutes; the table keeps running"; return; }
+  if (g.status === "error") { msg.textContent = g.message; btn.disabled = false; return; }
+  if (g.status === "queued") msg.textContent = "waiting" + (g.ahead ? ` (${g.ahead} hand${g.ahead > 1 ? "s" : ""} ahead)` : "") + "…";
+  if (g.status === "running") msg.textContent = `solving… ${g.seconds || 0} s`;
+  if (g.status !== "done") { gradeTimer = setTimeout(() => refreshGrade(no), 3000); return; }
+  const verdicts = {ok: "✓", small: "small", mistake: "mistake"};
+  msg.textContent = g.decisions.length ? `lost ${fmt(g.total_loss_bb)} bb against solver play` : "no decision of yours could be graded";
+  out.innerHTML = (g.decisions.length ? `<table><tr><th>Street</th><th>Spot</th><th>Board</th><th>You</th><th>Solver with your hand</th><th>Lost</th><th></th></tr>`
+    + g.decisions.map(d => `<tr class="${d.verdict}"><td>${d.street}</td><td>${esc(d.spot)}</td><td>${d.board ? d.board.match(/../g).map(mini).join(" ") : ""}</td>`
+      + `<td>${esc(d.played)}</td><td>${esc(d.solver || d.best)}</td><td>${fmt(d.loss_bb)} bb</td><td class="v">${verdicts[d.verdict]}</td></tr>`).join("")
+    + `</table>` : "")
+    + (g.notes && g.notes.length ? `<div class="gnote">not graded: ${g.notes.map(esc).join(", ")}</div>` : "")
+    + `<div class="gnote">Lost = solver EV of its best play minus EV of yours, over the opponent's whole range — not the money this hand won or lost.</div>`;
+}
+async function refreshGrade(no) { showGrade(no, await api("/api/grade?no=" + no)); }
+$("gradebtn").onclick = async () => { const no = tagFor; $("gradebtn").disabled = true; showGrade(no, await api("/api/grade", {hand_no: no})); };
 
 async function poll() {
   try { S = await api("/api/state"); render(); } catch (e) { $("status").textContent = "Table not reachable (session ended?)"; }
