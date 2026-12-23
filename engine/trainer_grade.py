@@ -30,6 +30,8 @@ from typing import Any, Dict, List, Mapping, Optional
 
 from engine.solver_check import NOISE_BB, PLAYED
 
+OFF_LINE = 0.01  # hand weight left at the node below which the solver's mix is not trained
+
 ENGINE_ROOT = Path(__file__).resolve().parents[1]
 STREETS = {"pre": "preflop", 0: "flop", 1: "turn", 2: "river"}
 NOTES = {  # solver_check's reasons for leaving a street out, in the page's words
@@ -76,7 +78,10 @@ def grade_rows(raw: Mapping[str, Any], deal_seed: Optional[int] = None) -> Dict[
         evs = decision.get("evs") or []
         best = max(range(len(evs)), key=lambda i: evs[i]) if evs else chosen
         mine = decision.get("mine") or []
-        in_mix = bool(mine) and (mine[chosen] or 0.0) >= PLAYED
+        # a hand the solver had (almost) all folded earlier has no trained mix
+        # here (an even split is the untouched start), but its EVs still hold
+        off_line = isinstance(decision.get("held"), (int, float)) and decision["held"] < OFF_LINE
+        in_mix = not off_line and bool(mine) and (mine[chosen] or 0.0) >= PLAYED
         verdict = "ok" if in_mix or loss < NOISE_BB else ("small" if loss < 1.0 else "mistake")
         street = decision.get("street")
         board = decision.get("board") or []
@@ -89,7 +94,7 @@ def grade_rows(raw: Mapping[str, Any], deal_seed: Optional[int] = None) -> Dict[
             "pot_bb": round(float(decision["pot"]), 2) if isinstance(decision.get("pot"), (int, float)) else None,
             "played": _label(decision, chosen),
             "best": _label(decision, best),
-            "solver": _mix(decision),
+            "solver": "off the solver's line (it folds this hand earlier)" if off_line else _mix(decision),
             "loss_bb": round(float(loss), 2),
             "verdict": verdict,
         })

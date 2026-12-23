@@ -90,6 +90,18 @@ class GraderTests(unittest.TestCase):
             self.assertEqual(grader.status(1)["message"], "solver check failed: x")
 
 
+class OffLineTests(unittest.TestCase):
+    def test_hand_folded_earlier_is_graded_by_ev_not_by_the_untrained_mix(self):
+        row = {"street": 2, "node": "river facing bet", "combo": "5h5c", "board": ["As", "9s", "4h", "Js", "7d"],
+               "pot": 63.8, "actions": [{"label": "Fold"}, {"label": "Call"}], "freqs": [0.47, 0.53],
+               "mine": [0.5, 0.5], "chosen": 1, "evs": [0.0, -12.3], "loss": 12.3, "held": 0.0, "hand": "t-5-0-Hero"}
+        graded = grade_rows({"postflop": [row]})["decisions"][0]
+        self.assertEqual(graded["verdict"], "mistake")
+        self.assertIn("off the solver's line", graded["solver"])
+        trained = grade_rows({"postflop": [dict(row, held=0.4)]})["decisions"][0]
+        self.assertEqual(trained["verdict"], "ok")
+
+
 class BatchTests(unittest.TestCase):
     def test_batch_split_by_seed_and_replays_apart(self):
         with tempfile.TemporaryDirectory() as tmp:
