@@ -113,6 +113,24 @@ class BatchTests(unittest.TestCase):
             self.assertEqual(calls, [[1, 2], [3]])  # hand 3 replays hand 1's deal: its own job
             self.assertEqual(grader.summary()["graded"], 3)
 
+    def test_big_batch_runs_in_chunks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            grader = Grader(Path(tmp))
+            grader.server_up = lambda: True
+            grader.chunk = 2
+            calls = []
+
+            def fake(records):
+                calls.append([r["hand_no"] for r in records])
+                return {r["hand_no"]: {"decisions": [], "total_loss_bb": 0.0, "notes": []} for r in records}
+
+            grader._grade = fake
+            grader.request_many([{"hand_no": n, "deal_seed": 100 + n} for n in range(1, 6)])
+            deadline = time.time() + 5
+            while len(grader.graded()) < 5 and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(calls, [[1, 2], [3, 4], [5]])
+
     def test_grade_rows_picks_one_hand_of_a_batch(self):
         raw = {"preflop": [dict(RAW["preflop"][0], hand="t-111-0"), dict(RAW["preflop"][0], hand="t-222-0", loss=0.5)],
                "postflop": [dict(RAW["postflop"][0], hand="t-222-0-Hero")], "flop_skips": {"multiway flop": 3}}

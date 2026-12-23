@@ -125,6 +125,7 @@ class Grader:
         self.timeout = timeout
         self.lock = threading.Lock()
         self.state: Dict[int, Dict[str, Any]] = {}
+        self.chunk = 50  # hands per solver run
         self.seq = 0  # request order, for "hands ahead" in the queue
         self._losses: Dict[int, float] = {}
         self.jobs: "queue.Queue[List[Mapping[str, Any]]]" = queue.Queue()
@@ -198,11 +199,12 @@ class Grader:
             return {"status": "ok", "queued": 0}
         if not self.server_up():
             return {"status": "error", "message": f"The solver is not running ({self.server}). Start GTOpen, then try again."}
-        # a replay shares its deck seed with the hand it replays, and a batch's
+        # jobs of at most self.chunk hands: each is saved when it ends, so the
+        # page shows progress and a crash loses one chunk only. A replay shares its deck seed with the hand it replays, and a batch's
         # results are told apart by seed: such hands go in separate jobs
         chunks: List[List[Mapping[str, Any]]] = []
         for record in todo:
-            chunk = next((c for c in chunks if all(r["deal_seed"] != record["deal_seed"] for r in c)), None)
+            chunk = next((c for c in chunks if len(c) < self.chunk and all(r["deal_seed"] != record["deal_seed"] for r in c)), None)
             if chunk is None:
                 chunks.append([record])
             else:
