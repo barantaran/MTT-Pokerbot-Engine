@@ -378,6 +378,10 @@ class TrainerSession:
         self.tags: Dict[int, Dict[str, Any]] = {}
         self.error: Optional[str] = None
         self.hero_net = 0
+        # drill: "normal" (the button moves), "seat" (you always sit at drill_position)
+        # or "replay" (the queued hands' cards, board and seat come back, one by one)
+        self.drill: Dict[str, Any] = {"mode": "normal", "position": "", "queue": []}
+        self.on_finish: Optional[Any] = None  # called with each finished hand's record
         self.lineup_rows, self.lineup_specs = _expand_named_lineup(list(lineup), library)
         seats = sum(self.lineup_rows.values()) + sum(int(s.get("count", 1)) for s in self.lineup_specs)
         if seats != cash.seats - 1:
@@ -431,12 +435,12 @@ class TrainerSession:
                 labels = position_labels(self.cash.seats)
                 while not self.stopped.is_set():
                     self.hand_no += 1
-                    shift = self.hand_no % self.cash.seats
+                    shift, deck_seed, drill = self._next_deal(labels)
                     seated = self.order[shift:] + self.order[:shift]
-                    deck_seed = self.rng.getrandbits(63)
                     self.current = {
                         "hand_no": self.hand_no,
                         "deal_seed": deck_seed,
+                        "drill": drill,
                         "phys_seat": {b.name: self.order.index(b) for b in seated},
                         "positions": {b.name: labels[i] for i, b in enumerate(seated)},
                         "events": None,
@@ -456,6 +460,47 @@ class TrainerSession:
 
     _hero_quit_midhand = False
 
+    def _next_deal(self, labels: Sequence[str]) -> Tuple[int, int, str]:
+        """Seat shift, deck seed and drill label of the next hand. The hero sits
+        at physical seat 0, so a shift puts them at labels[(seats - shift) % seats]."""
+
+        seats = self.cash.seats
+        with self.lock:
+            mode, position, queue_ = self.drill["mode"], self.drill["position"], self.drill["queue"]
+            if mode == "replay":
+                while queue_:
+                    source = next((r for r in self.records if int(r["hand_no"]) == queue_[0]), None)
+                    queue_.pop(0)
+                    hero = next((s for s in (source or {}).get("seats", []) if s["name"] == HERO), None)
+                    if hero and hero["position"] in labels:
+                        if not queue_:
+                            self.drill["mode"] = "normal"
+                        shift = (seats - labels.index(hero["position"])) % seats
+                        return shift, int(source["deal_seed"]), f"replay #{source['hand_no']}"
+                self.drill["mode"] = "normal"
+            elif mode == "seat" and position in labels:
+                shift = (seats - labels.index(position)) % seats
+                return shift, self.rng.getrandbits(63), f"seat {position}"
+        return self.hand_no % seats, self.rng.getrandbits(63), ""
+
+    def set_drill(self, mode: str, position: str = "", hands: Sequence[int] = ()) -> Dict[str, Any]:
+        """Change the drill from the next hand on."""
+
+        labels = position_labels(self.cash.seats)
+        with self.lock:
+            known = {int(r["hand_no"]) for r in self.records}
+            if mode == "seat" and position in labels:
+                self.drill = {"mode": "seat", "position": position, "queue": []}
+            elif mode == "replay":
+                queue_ = [int(n) for n in hands if int(n) in known]
+                self.drill = {"mode": "replay" if queue_ else "normal", "position": "", "queue": queue_}
+            else:
+                self.drill = {"mode": "normal", "position": "", "queue": []}
+            return self.drill_view()
+
+    def drill_view(self) -> Dict[str, Any]:
+        return {"mode": self.drill["mode"], "position": self.drill["position"], "left": len(self.drill["queue"])}
+
     def _finish_hand(self, seated: Sequence[Any], nets: Sequence[int], events: List[Dict[str, Any]], labels: Sequence[str]) -> None:
         hero_net = next(net for bot, net in zip(seated, nets) if bot.name == HERO)
         record = {
@@ -463,6 +508,7 @@ class TrainerSession:
             "played_at": datetime.now().strftime("%Y/%m/%d %H:%M:%S"),
             "deal_seed": self.current["deal_seed"],
             "rotation": 0,
+            **({"drill": self.current["drill"]} if self.current.get("drill") else {}),
             "big_blind": self.cash.big_blind,
             "seats": [
                 {"name": b.name, "population": self.population[b.name], "position": labels[i]}
@@ -483,6 +529,11 @@ class TrainerSession:
                 fh.write(json.dumps(record, default=str) + "\n")
             with (self.out_dir / "hands.txt").open("a") as fh:
                 fh.write(text)
+        if self.on_finish is not None:
+            try:
+                self.on_finish(record)
+            except Exception:  # a grading hiccup must not stop the table
+                pass
 
     def wait_for_hero(self, decision: Dict[str, Any]) -> Optional[Tuple[str, int]]:
         with self.lock:
@@ -546,6 +597,7 @@ class TrainerSession:
             "out_dir": str(self.out_dir),
             "error": error,
             "bots": sorted({pop for name, pop in (getattr(self, "population", None) or {}).items() if name != HERO}),
+            "drill": self.drill_view(),
         }
         if current is None:
             return {"session": session, "hand": None, "decision": None}
@@ -605,6 +657,7 @@ class TrainerSession:
                 "no": no, "position": hero_seat.get("position", ""), "cards": cards, "board": board,
                 "net_bb": round(int(record.get("hero_net", 0)) / bb, 2),
                 "tags": row_tags.get("tags", []), "note": row_tags.get("note", ""),
+                "drill": record.get("drill", ""),
             })
         return rows
 
@@ -674,7 +727,14 @@ def make_handler(session: TrainerSession, grader: Optional[Grader] = None):
             elif url.path == "/api/state":
                 self._json(session.view())
             elif url.path == "/api/hands":
-                self._json(session.hand_list(query.get("tag")))
+                rows = session.hand_list(query.get("tag"))
+                if grader is not None:
+                    losses = grader.losses()
+                    for row in rows:
+                        row["solver_loss_bb"] = losses.get(row["no"])
+                self._json(rows)
+            elif url.path == "/api/grading":
+                self._json(grader.summary() if grader is not None else {"off": True})
             elif url.path == "/api/hand":
                 no = int(query.get("no", 0))
                 self._json({"text": session.history_text(hand_no=no), "tags": session.tags.get(no)})
@@ -716,6 +776,18 @@ def make_handler(session: TrainerSession, grader: Optional[Grader] = None):
                     self._json({"status": "error", "message": "no such finished hand"}, 404)
                 else:
                     self._json(grader.request(record))
+            elif path == "/api/grade_all":
+                if grader is None:
+                    self._json({"status": "error", "message": "grading is off"})
+                else:
+                    with session.lock:
+                        records = list(session.records)
+                    self._json(grader.request_many(records))
+            elif path == "/api/drill":
+                hands = list(body.get("hands") or [])
+                if body.get("mode") == "replay" and body.get("source") == "mistakes" and grader is not None:
+                    hands = grader.mistake_hands(min_loss_bb=float(body.get("min_loss_bb", 1.0)))
+                self._json(session.set_drill(str(body.get("mode", "normal")), str(body.get("position", "")), hands))
             elif path == "/api/quit":
                 session.stop()
                 self._json({"result": "stopped"})
@@ -768,6 +840,8 @@ def main(argv: Optional[List[str]] = None) -> None:
     )
     session.start()
     grader = None if args.solver == "off" else Grader(out, server=args.solver, gtopen=Path(args.gtopen) if args.gtopen else None)
+    if grader is not None:  # a replayed hand is graded as soon as it ends
+        session.on_finish = lambda record: grader.request(record) if str(record.get("drill", "")).startswith("replay") else None
     server = ThreadingHTTPServer((args.host, args.port), make_handler(session, grader))
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.25}, daemon=True).start()

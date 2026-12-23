@@ -51,43 +51,91 @@ class GraderTests(unittest.TestCase):
             grader.server_up = lambda: True
             gate, calls = threading.Event(), []
 
-            def fake(record):
-                calls.append(record["hand_no"])
+            def fake(records):
+                calls.append([r["hand_no"] for r in records])
                 gate.wait(5)
-                return {"decisions": [], "total_loss_bb": 0.0, "notes": []}
+                return {r["hand_no"]: {"decisions": [], "total_loss_bb": 0.0, "notes": []} for r in records}
 
             grader._grade = fake
-            self.assertEqual(grader.request({"hand_no": 3})["status"], "queued")
-            self.assertEqual(grader.request({"hand_no": 4})["status"], "queued")
+            self.assertEqual(grader.request({"hand_no": 3, "deal_seed": 30})["status"], "queued")
+            self.assertEqual(grader.request({"hand_no": 4, "deal_seed": 40})["status"], "queued")
             deadline = time.time() + 5
             while grader.status(3)["status"] != "running" and time.time() < deadline:
                 time.sleep(0.01)
             self.assertEqual((grader.status(4)["status"], grader.status(4)["ahead"]), ("queued", 1))
-            self.assertEqual(grader.request({"hand_no": 3})["status"], "running")  # asked twice, run once
+            self.assertEqual(grader.request({"hand_no": 3, "deal_seed": 30})["status"], "running")  # asked twice, run once
             gate.set()
             while grader.status(4)["status"] != "done" and time.time() < deadline:
                 time.sleep(0.01)
-            self.assertEqual(calls, [3, 4])
+            self.assertEqual(calls, [[3], [4]])
             self.assertTrue((Path(tmp) / "grades" / "3.json").exists())
             self.assertEqual(Grader(Path(tmp)).status(3)["status"], "done")  # read back after a restart
 
     def test_solver_down_and_failure_are_reported(self):
         with tempfile.TemporaryDirectory() as tmp:
             grader = Grader(Path(tmp), server="http://127.0.0.1:9")
-            down = grader.request({"hand_no": 1})
+            down = grader.request({"hand_no": 1, "deal_seed": 10})
             self.assertEqual(down["status"], "error")
             self.assertIn("not running", down["message"])
             grader.server_up = lambda: True
 
-            def boom(record):
+            def boom(records):
                 raise RuntimeError("solver check failed: x")
 
             grader._grade = boom
-            grader.request({"hand_no": 1})
+            grader.request({"hand_no": 1, "deal_seed": 10})
             deadline = time.time() + 5
             while grader.status(1)["status"] != "error" and time.time() < deadline:
                 time.sleep(0.01)
             self.assertEqual(grader.status(1)["message"], "solver check failed: x")
+
+
+class BatchTests(unittest.TestCase):
+    def test_batch_split_by_seed_and_replays_apart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            grader = Grader(Path(tmp))
+            grader.server_up = lambda: True
+            gate, calls = threading.Event(), []
+
+            def fake(records):
+                calls.append([r["hand_no"] for r in records])
+                gate.wait(5)
+                return {r["hand_no"]: {"decisions": [], "total_loss_bb": 0.0, "notes": []} for r in records}
+
+            grader._grade = fake
+            hands = [{"hand_no": 1, "deal_seed": 11}, {"hand_no": 2, "deal_seed": 22}, {"hand_no": 3, "deal_seed": 11}]
+            self.assertEqual(grader.request_many(hands), {"status": "ok", "queued": 3})
+            self.assertEqual(grader.request_many(hands), {"status": "ok", "queued": 0})  # already queued
+            gate.set()
+            deadline = time.time() + 5
+            while len(grader.graded()) < 3 and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(calls, [[1, 2], [3]])  # hand 3 replays hand 1's deal: its own job
+            self.assertEqual(grader.summary()["graded"], 3)
+
+    def test_grade_rows_picks_one_hand_of_a_batch(self):
+        raw = {"preflop": [dict(RAW["preflop"][0], hand="t-111-0"), dict(RAW["preflop"][0], hand="t-222-0", loss=0.5)],
+               "postflop": [dict(RAW["postflop"][0], hand="t-222-0-Hero")], "flop_skips": {"multiway flop": 3}}
+        one = grade_rows(raw, deal_seed=222)
+        self.assertEqual(len(one["decisions"]), 2)
+        self.assertAlmostEqual(one["total_loss_bb"], 10.14)
+        self.assertEqual(one["notes"], [])  # a batch's skip counts are not per hand
+        self.assertEqual(len(grade_rows(raw, deal_seed=111)["decisions"]), 1)
+
+
+class MistakeHandsTests(unittest.TestCase):
+    def test_costliest_first_and_threshold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            grades = Path(tmp) / "grades"
+            grades.mkdir()
+            def write(no, losses):
+                rows = [{"loss_bb": l, "verdict": "mistake" if l >= 1 else "small"} for l in losses]
+                (grades / f"{no}.json").write_text(json.dumps({"decisions": rows}))
+            write(3, [0.4]); write(7, [2.0, 0.1]); write(9, [9.6]); write(11, [1.0])
+            (grades / "9.raw.json").write_text("{}")
+            grader = Grader(Path(tmp))
+            self.assertEqual(grader.mistake_hands(), [9, 7, 11])
+            self.assertEqual(grader.mistake_hands(min_loss_bb=5), [9])
 
 
 class GradeApiTests(unittest.TestCase):
@@ -97,11 +145,11 @@ class GradeApiTests(unittest.TestCase):
                 tags = {}
 
                 def record(self, no):
-                    return {"hand_no": no} if no == 5 else None
+                    return {"hand_no": no, "deal_seed": 50} if no == 5 else None
 
             grader = Grader(Path(tmp))
             grader.server_up = lambda: True
-            grader._grade = lambda record: {"decisions": [], "total_loss_bb": 0.0, "notes": []}
+            grader._grade = lambda records: {r["hand_no"]: {"decisions": [], "total_loss_bb": 0.0, "notes": []} for r in records}
             server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(FakeSession(), grader))
             threading.Thread(target=server.serve_forever, daemon=True).start()
             base = f"http://127.0.0.1:{server.server_address[1]}"

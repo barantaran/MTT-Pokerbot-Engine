@@ -139,6 +139,39 @@ class HumanTableTests(unittest.TestCase):
                     got = by_nick.get(record["aliases"][name], 0.0) + back - player["total"] / 100.0
                     self.assertAlmostEqual(got, net / 100.0, places=2, msg=text)
 
+    def test_drills_fix_the_seat_and_replay_a_deal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session = _session(Path(tmp), seed=5)
+            session.start()
+            rng = random.Random(1)
+            try:
+                _play(session, 3, rng)
+                session.set_drill("seat", "BB")
+                _play(session, 9, rng)
+                drilled = [r for r in session.records if r.get("drill")]
+                self.assertGreaterEqual(len(drilled), 5)
+                for record in drilled:
+                    self.assertEqual(record["drill"], "seat BB")
+                    self.assertEqual(next(s["position"] for s in record["seats"] if s["name"] == HERO), "BB")
+                source = session.records[1]
+                self.assertEqual(session.set_drill("replay", hands=[source["hand_no"], 999])["left"], 1)
+                _play(session, len(session.records) + 3, rng)
+                replays = [r for r in session.records if r.get("drill") == f"replay #{source['hand_no']}"]
+                self.assertEqual(len(replays), 1)
+                replay = replays[0]
+                self.assertEqual(replay["deal_seed"], source["deal_seed"])
+
+                def hero_view(record):
+                    cards = next(e["cards"] for e in record["events"] if e.get("type") == "deal" and e.get("player") == HERO)
+                    return cards, next(s["position"] for s in record["seats"] if s["name"] == HERO)
+
+                self.assertEqual(hero_view(replay), hero_view(source))
+                self.assertEqual(session.drill_view()["mode"], "normal")  # back to normal after the queue
+                self.assertFalse(session.records[-1].get("drill"))
+            finally:
+                session.stop()
+                session.thread.join(5)
+
     def test_web_api_round_trip(self):
         with tempfile.TemporaryDirectory() as tmp:
             session = _session(Path(tmp), seed=2)

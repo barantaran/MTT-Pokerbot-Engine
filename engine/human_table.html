@@ -103,15 +103,30 @@
     <button id="savetag" style="margin-top:6px">Save tags</button> <span id="tagmsg" style="color:var(--dim)"></span>
   </div>
   <div>
+    <h3>Drill</h3>
+    <select id="drillmode" tabindex="-1">
+      <option value="normal">Normal: the button moves</option>
+      <option value="seat:BB">Always sit in the BB</option>
+      <option value="seat:SB">Always sit in the SB</option>
+      <option value="seat:BTN">Always sit on the BTN</option>
+      <option value="seat:CO">Always sit in the CO</option>
+      <option value="seat:HJ">Always sit in the HJ</option>
+      <option value="seat:UTG">Always sit in UTG</option>
+      <option value="replay:mistakes">Replay my graded mistakes (1 bb+)</option>
+    </select>
+    <div id="drillmsg" style="color:var(--dim); margin-top:4px"></div>
+  </div>
+  <div>
     <h3>Hands</h3>
     <input id="filter" placeholder="filter by tag">
     <div style="margin:6px 0">
       <a id="exportall" href="/export/hands.txt">Download all (PokerStars format)</a> ·
       <a id="exporttag" href="#">Download filtered</a>
     </div>
+    <div style="margin:6px 0"><button id="gradeall" tabindex="-1">Grade all ungraded hands</button> <span id="gradingmsg" style="color:var(--dim)"></span></div>
     <div id="hands"></div>
     <div id="hhview"></div>
-    <div id="grade"><button id="gradebtn">Grade with solver</button> <span id="grademsg" style="color:var(--dim)"></span><div id="gradeout"></div></div>
+    <div id="grade"><button id="gradebtn">Grade with solver</button> <button id="replaybtn" title="Deal this hand again next: same cards, board and seat">Replay this hand</button> <span id="grademsg" style="color:var(--dim)"></span><div id="gradeout"></div></div>
   </div>
   <div><button id="quit">End session</button></div>
 </div>
@@ -243,6 +258,8 @@ async function loadHands() {
   $("exporttag").href = "/export/hands.txt" + (tag ? "?tag=" + encodeURIComponent(tag) : "");
   $("hands").innerHTML = rows.slice(-200).reverse().map(r =>
     `<div data-no="${r.no}">#${r.no} ${r.position.padEnd(3)} ${r.cards.join("")} <span class="${r.net_bb<0?'neg':r.net_bb>0?'pos2':''}">${r.net_bb>0?'+':''}${fmt(r.net_bb)}</span>`
+    + `${r.solver_loss_bb != null ? ` <span title="lost against solver play" class="${r.solver_loss_bb >= 1 ? 'neg' : ''}" style="${r.solver_loss_bb >= 1 ? '' : 'color:var(--dim)'}">solver −${fmt(r.solver_loss_bb)}</span>` : ""}`
+    + `${r.drill ? ` <span style="color:var(--gold)">(${r.drill})</span>` : ""}`
     + `${r.tags.length ? " [" + r.tags.join(",") + "]" : ""}</div>`).join("");
   $("hands").querySelectorAll("div").forEach(el => el.onclick = async () => {
     const r = await api("/api/hand?no=" + el.dataset.no);
@@ -281,8 +298,46 @@ function showGrade(no, g) {
 async function refreshGrade(no) { showGrade(no, await api("/api/grade?no=" + no)); }
 $("gradebtn").onclick = async () => { const no = tagFor; $("gradebtn").disabled = true; showGrade(no, await api("/api/grade", {hand_no: no})); };
 
+// Drills: a fixed seat, or hands dealt again (same cards, board and seat; the bots may play differently).
+function showDrill(d) {
+  if (!d) return;
+  const value = d.mode === "seat" ? "seat:" + d.position : d.mode === "replay" ? "replay:mistakes" : "normal";
+  if (document.activeElement !== $("drillmode") && $("drillmode").value !== value && !(d.mode === "replay")) $("drillmode").value = value;
+  $("drillmsg").textContent = d.mode === "replay" ? `replay drill: ${d.left} more hand${d.left === 1 ? "" : "s"} queued; each replay is graded when it ends`
+    : d.mode === "seat" ? `you sit in the ${d.position} every hand (from the next hand)` : "";
+}
+async function setDrill(value, hands) {
+  const [mode, arg] = value.split(":");
+  const body = mode === "seat" ? {mode, position: arg} : mode === "replay" ? (hands ? {mode, hands} : {mode, source: "mistakes"}) : {mode: "normal"};
+  const d = await api("/api/drill", body);
+  if (mode === "replay" && d.mode !== "replay" && !hands) { $("drillmsg").textContent = "no graded hand has a mistake of 1 bb or more yet: grade some hands first"; $("drillmode").value = "normal"; return; }
+  showDrill(d);
+  if (d.mode === "replay") $("drillmsg").textContent = `replay starts with the next hand (${d.left} queued); each replay is graded when it ends`;
+}
+// Grading of all hands at once (one solver run per batch; the table keeps running).
+let lastGraded = -1;
+async function refreshGrading() {
+  const g = await api("/api/grading");
+  if (g.off) { $("gradeall").style.display = "none"; return; }
+  const busy = g.queued + g.running;
+  $("gradeall").disabled = busy > 0;
+  $("gradingmsg").textContent = `${g.graded} graded` + (g.running ? ` · solving ${g.running} hand${g.running > 1 ? "s" : ""} (${Math.floor(g.seconds / 60)} min)` : "") + (g.queued ? ` · ${g.queued} waiting` : "");
+  if (g.graded !== lastGraded) { if (lastGraded >= 0) loadHands(); lastGraded = g.graded; }
+}
+$("gradeall").onclick = async () => {
+  $("gradeall").disabled = true;
+  const r = await api("/api/grade_all", {});
+  if (r.status === "error") { $("gradingmsg").textContent = r.message; $("gradeall").disabled = false; }
+  else { $("gradingmsg").textContent = r.queued ? `${r.queued} hands queued: about ${Math.max(1, Math.round(r.queued / 8))} min` : "every hand is graded"; }
+  setTimeout(refreshGrading, 1500);
+};
+setInterval(refreshGrading, 5000); refreshGrading();
+
+$("drillmode").onchange = () => setDrill($("drillmode").value);
+$("replaybtn").onclick = () => { $("drillmode").value = "replay:mistakes"; setDrill("replay", [tagFor]); };
+
 async function poll() {
-  try { S = await api("/api/state"); render(); } catch (e) { $("status").textContent = "Table not reachable (session ended?)"; }
+  try { S = await api("/api/state"); render(); showDrill(S.session.drill); } catch (e) { $("status").textContent = "Table not reachable (session ended?)"; }
 }
 $("fold").onclick = () => act("fold");
 $("call").onclick = () => act(S.decision && S.decision.call > 0 ? "call" : "check");
