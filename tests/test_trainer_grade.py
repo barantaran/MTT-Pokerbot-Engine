@@ -102,6 +102,22 @@ class OffLineTests(unittest.TestCase):
         self.assertEqual(trained["verdict"], "ok")
 
 
+class AutoGradeTests(unittest.TestCase):
+    def test_auto_grade_switch_is_kept_and_grades_finished_hands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            grader = Grader(Path(tmp))
+            asked = []
+            grader.request = lambda record: asked.append(record["hand_no"])
+            grader.on_finish({"hand_no": 1})
+            grader.on_finish({"hand_no": 2, "drill": "replay #1"})
+            self.assertEqual(asked, [2])  # off: only replays
+            grader.set_auto(True)
+            grader.on_finish({"hand_no": 3})
+            self.assertEqual(asked, [2, 3])
+            self.assertTrue(Grader(Path(tmp)).auto)  # kept across restarts
+            self.assertTrue(grader.summary()["auto"])
+
+
 class BatchTests(unittest.TestCase):
     def test_batch_split_by_seed_and_replays_apart(self):
         with tempfile.TemporaryDirectory() as tmp:

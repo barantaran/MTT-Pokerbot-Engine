@@ -125,6 +125,11 @@ class Grader:
     def __init__(self, out_dir: Path, *, server: str = "http://127.0.0.1:3737",
                  gtopen: Optional[Path] = None, timeout: float = 1800.0):
         self.dir = Path(out_dir) / "grades"
+        self.settings = Path(out_dir) / "grading.json"  # kept across restarts
+        try:
+            self.auto = bool(json.loads(self.settings.read_text()).get("auto"))
+        except (OSError, ValueError):
+            self.auto = False  # grade each hand when it ends
         self.server = server.rstrip("/")
         self.gtopen = gtopen
         self.timeout = timeout
@@ -181,12 +186,24 @@ class Grader:
             state["seconds"] = round(time.time() - state["at"])
         return state
 
+    def set_auto(self, on: bool) -> None:
+        self.auto = bool(on)
+        self.settings.parent.mkdir(parents=True, exist_ok=True)
+        self.settings.write_text(json.dumps({"auto": self.auto}))
+
+    def on_finish(self, record: Mapping[str, Any]) -> None:
+        """A finished hand is graded when auto grading is on, and always when
+        it was a replay drill (the point of replaying it is the new grade)."""
+        if self.auto or str(record.get("drill", "")).startswith("replay"):
+            self.request(record)
+
     def summary(self) -> Dict[str, Any]:
         """Grading at a glance, for the page: hands graded, waiting, running."""
         with self.lock:
             states = list(self.state.values())
         running = [s for s in states if s["status"] == "running"]
         return {
+            "auto": self.auto,
             "graded": len(self.graded()),
             "queued": sum(1 for s in states if s["status"] == "queued"),
             "running": len(running),

@@ -783,6 +783,12 @@ def make_handler(session: TrainerSession, grader: Optional[Grader] = None):
                     with session.lock:
                         records = list(session.records)
                     self._json(grader.request_many(records))
+            elif path == "/api/autograde":
+                if grader is None:
+                    self._json({"status": "error", "message": "grading is off"})
+                else:
+                    grader.set_auto(bool(body.get("on")))
+                    self._json(grader.summary())
             elif path == "/api/drill":
                 hands = list(body.get("hands") or [])
                 if body.get("mode") == "replay" and body.get("source") == "mistakes" and grader is not None:
@@ -819,6 +825,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     parser.add_argument("--seed", type=int)
     parser.add_argument("--bot-delay", type=float, default=0.8, help="seconds a bot takes at least to act")
     parser.add_argument("--solver", default="http://127.0.0.1:3737", help="GTOpen server for hand grades ('off' to hide grading)")
+    parser.add_argument("--auto-grade", action="store_true", help="grade every hand when it ends (also a switch on the page)")
     parser.add_argument("--gtopen", help="GTOpen folder, if not ~/poker-ai/GTOpen")
     args = parser.parse_args(argv)
 
@@ -840,8 +847,10 @@ def main(argv: Optional[List[str]] = None) -> None:
     )
     session.start()
     grader = None if args.solver == "off" else Grader(out, server=args.solver, gtopen=Path(args.gtopen) if args.gtopen else None)
-    if grader is not None:  # a replayed hand is graded as soon as it ends
-        session.on_finish = lambda record: grader.request(record) if str(record.get("drill", "")).startswith("replay") else None
+    if grader is not None:
+        if args.auto_grade:
+            grader.set_auto(True)
+        session.on_finish = grader.on_finish
     server = ThreadingHTTPServer((args.host, args.port), make_handler(session, grader))
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.25}, daemon=True).start()

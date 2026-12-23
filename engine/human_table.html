@@ -123,7 +123,8 @@
       <a id="exportall" href="/export/hands.txt">Download all (PokerStars format)</a> ·
       <a id="exporttag" href="#">Download filtered</a>
     </div>
-    <div style="margin:6px 0"><button id="gradeall" tabindex="-1">Grade all ungraded hands</button> <span id="gradingmsg" style="color:var(--dim)"></span></div>
+    <div style="margin:6px 0"><button id="gradeall" tabindex="-1">Grade all ungraded hands</button> <span id="gradingmsg" style="color:var(--dim)"></span>
+      <div><label title="each finished hand is sent to the solver; its grade shows in the list a minute or so later"><input type="checkbox" id="autograde" tabindex="-1"> grade each hand when it ends</label></div></div>
     <div id="hands"></div>
     <div id="hhview"></div>
     <div id="grade"><button id="gradebtn">Grade with solver</button> <button id="replaybtn" title="Deal this hand again next: same cards, board and seat">Replay this hand</button> <span id="grademsg" style="color:var(--dim)"></span><div id="gradeout"></div></div>
@@ -321,9 +322,14 @@ async function refreshGrading() {
   if (g.off) { $("gradeall").style.display = "none"; return; }
   const busy = g.queued + g.running;
   $("gradeall").disabled = busy > 0;
+  $("autograde").checked = !!g.auto;
   $("gradingmsg").textContent = `${g.graded} graded` + (g.running ? ` · solving ${g.running} hand${g.running > 1 ? "s" : ""} (${Math.floor(g.seconds / 60)} min)` : "") + (g.queued ? ` · ${g.queued} waiting` : "");
   if (g.graded !== lastGraded) { if (lastGraded >= 0) loadHands(); lastGraded = g.graded; }
 }
+$("autograde").onchange = async () => {
+  await api("/api/autograde", {on: $("autograde").checked});
+  refreshGrading();
+};
 $("gradeall").onclick = async () => {
   $("gradeall").disabled = true;
   const r = await api("/api/grade_all", {});
